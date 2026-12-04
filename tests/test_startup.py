@@ -27,7 +27,7 @@ class StartupTest(unittest.TestCase):
                         MAX_WEBHOOK_SECRET=SECRET, GIVEAWAY_DB_PATH=str(self.db),
                         GIVEAWAY_TIMEZONE="Europe/Moscow", MAX_CHANNEL_IDS="",
                         MAX_COMMENTS_ENABLED="0", WEBHOOK_PORT=str(self.port),
-                        PYTHONUTF8="1")
+                        PYTHONUTF8="1", DEV_TUNNEL="0")
 
     def start(self, *args):
         process = subprocess.Popen(
@@ -115,3 +115,71 @@ class StartupTest(unittest.TestCase):
         self.assertIn("WEBHOOK_PORT", output)
         self.env["WEBHOOK_PORT"] = str(self.port)
         self.assertEqual(self.wait_for_http(self.start()), 403)
+
+    def test_tunnel_uses_separate_token_and_database(self):
+        env = dict(self.env, DEV_TUNNEL="1", MAX_DEV_BOT_TOKEN="different-test-token",
+                   GIVEAWAY_DEV_DB_PATH=str(self.db.with_name("dev.db")))
+        checked = subprocess.run(
+            [sys.executable, "-c",
+             "from config import MAX_BOT_TOKEN, DB_PATH, validate_worker; "
+             "validate_worker(); assert MAX_BOT_TOKEN == 'different-test-token'; "
+             "assert DB_PATH.name == 'dev.db'"],
+            cwd=ROOT, env=env, capture_output=True, timeout=8,
+        )
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
+        env["MAX_DEV_BOT_TOKEN"] = env["MAX_BOT_TOKEN"]
+        refused = subprocess.run(
+            [sys.executable, str(ROOT / "bot.py")],
+            cwd=ROOT, env=env, capture_output=True, timeout=8,
+        )
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn(b"MAX_DEV_BOT_TOKEN", refused.stderr)
+        self.assertFalse(self.db.with_name("dev.db").exists())
+
+    def test_tunnel_mode_starts_local_receiver_before_registration(self):
+        dev_db = self.db.with_name("dev.db")
+        env = dict(self.env, DEV_TUNNEL="1", MAX_DEV_BOT_TOKEN="different-test-token",
+                   GIVEAWAY_DEV_DB_PATH=str(dev_db))
+        script = """
+import runpy
+from contextlib import contextmanager
+from urllib.error import HTTPError
+from urllib.request import urlopen
+from unittest.mock import Mock, patch
+
+@contextmanager
+def mock_tunnel(port, lock_path, stop):
+    try:
+        urlopen(f'http://127.0.0.1:{port}/webhook', timeout=2).close()
+    except HTTPError as error:
+        with error:
+            assert error.code == 405, error
+    else:
+        raise AssertionError('Expected actual webhook receiver')
+    yield Mock(poll=lambda: None)
+
+with patch('dev_tunnel.dev_tunnel', mock_tunnel):
+    runpy.run_path('bot.py', run_name='__main__')
+"""
+        process = subprocess.Popen(
+            [sys.executable, "-c", script], cwd=ROOT, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
+        )
+        self.addCleanup(self.cleanup_process, process)
+        self.assertEqual(self.wait_for_http(process), 403)
+        self.assertEqual(self.post(SECRET), 200)
+        deadline = time.monotonic() + 8
+        rows = []
+        while time.monotonic() < deadline:
+            with closing(sqlite3.connect(dev_db)) as conn:
+                rows = conn.execute("SELECT status FROM inbox").fetchall()
+            if rows == [("done",)]:
+                break
+            time.sleep(0.1)
+        self.assertEqual(rows, [("done",)])
+        self.assertFalse(self.db.exists())
+        if os.name != "nt":
+            process.send_signal(signal.SIGTERM)
+            stdout, _ = process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 0, stdout)

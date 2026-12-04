@@ -1,6 +1,7 @@
 """Portable process startup; all giveaway behavior stays in the worker."""
 import errno
 import os
+import threading
 from contextlib import contextmanager
 
 
@@ -30,7 +31,7 @@ def worker_lock(path):
 
 
 @contextmanager
-def webhook_server():
+def webhook_server(*, background=False):
     from waitress import create_server, wasyncore
 
     from webhook import MAX_BODY, create_app
@@ -48,8 +49,14 @@ def webhook_server():
         create_app(), host="127.0.0.1", port=port, map=sockets,
         threads=2, max_request_body_size=MAX_BODY, asyncore_loop_timeout=0.25,
     )
+    thread = None
     try:
-        yield server
+        if background:
+            thread = threading.Thread(target=server.run, name="dev-webhook", daemon=True)
+            thread.start()
+        yield server, thread
     finally:
         server.task_dispatcher.shutdown()
         wasyncore.close_all(sockets, ignore_all=True)
+        if thread is not None:
+            thread.join(timeout=3)

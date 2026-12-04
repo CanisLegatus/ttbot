@@ -16,7 +16,7 @@ import bot
 import database
 from runtime import webhook_server, worker_lock
 import panel
-from config import ADMIN_IDS, CHANNEL_IDS, WEBHOOK_SECRET, validate_webhook, validate_worker
+from config import ADMIN_IDS, CHANNEL_IDS, DEV_TUNNEL, WEBHOOK_SECRET, validate_webhook, validate_worker
 
 log = logging.getLogger(__name__)
 EIGHT_HOURS = 8 * 3600
@@ -484,6 +484,8 @@ def register_webhook(url):
 
 def run_worker(*, with_webhook=False):
     validate_worker()
+    if DEV_TUNNEL and not with_webhook:
+        raise SystemExit("DEV_TUNNEL запускается командой python bot.py без аргументов")
     if with_webhook:
         validate_webhook()
     lock_path = Path(database.DB_NAME).with_suffix(".worker.lock")
@@ -492,7 +494,6 @@ def run_worker(*, with_webhook=False):
         database.init_db()
         with database.get_connection(write=True) as conn:
             conn.execute("UPDATE outbox SET status='pending',attempts=attempts+1 WHERE status='sending'")
-        http = stack.enter_context(webhook_server()) if with_webhook else None
         stop = threading.Event()
         serving = False
 
@@ -516,6 +517,14 @@ def run_worker(*, with_webhook=False):
         for sig in signals:
             previous = signal.signal(sig, shutdown)
             stack.callback(signal.signal, sig, previous)
+        http, http_thread = stack.enter_context(webhook_server(background=DEV_TUNNEL)) if with_webhook else (None, None)
+        tunnel = None
+        if DEV_TUNNEL:
+            from dev_tunnel import dev_tunnel
+
+            tunnel = stack.enter_context(dev_tunnel(http.effective_port, lock_path, stop))
+        if stop.is_set():
+            return
         jobs = (
             ("admin-events", lambda: next_event("admin"), 0.5),
             ("joins", lambda: next_event("join"), 0.5),
@@ -534,7 +543,11 @@ def run_worker(*, with_webhook=False):
                 thread.start()
                 started.append(thread)
             log.info("worker_started")
-            if http:
+            if tunnel is not None:
+                while not stop.wait(0.25):
+                    if tunnel.poll() is not None or not http_thread.is_alive():
+                        raise RuntimeError("Тестовый туннель или приёмник остановился")
+            elif http:
                 log.info("webhook_listening url=http://127.0.0.1:%s/webhook", http.effective_port)
                 if not stop.is_set():
                     serving = True

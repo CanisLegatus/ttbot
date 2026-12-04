@@ -4,3 +4,6 @@ __pycache__/
 *.db
 *.db-*
 *.worker.lock
+
+*.dev-webhook.json
+*.dev-webhook.tmp
