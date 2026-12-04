@@ -836,7 +836,7 @@ def main():
     from service import metrics, register_webhook, run_worker
 
     parser = argparse.ArgumentParser(description="Бот розыгрышей MAX")
-    parser.add_argument("command", nargs="?", choices=["worker", "migrate", "status", "register-webhook"], default="worker")
+    parser.add_argument("command", nargs="?", choices=["worker", "migrate", "status", "register-webhook"])
     parser.add_argument("url", nargs="?", help="Публичный HTTPS-адрес для команды register-webhook")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -850,7 +850,7 @@ def main():
     elif args.command == "migrate":
         init_db()
     else:
-        run_worker()
+        run_worker(with_webhook=args.command is None)
 
 
 if __name__ == "__main__":

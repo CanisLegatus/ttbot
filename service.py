@@ -1,10 +1,11 @@
-import fcntl
 import json
 import logging
+import os
 import random
 import signal
 import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -13,6 +14,7 @@ import requests
 
 import bot
 import database
+from runtime import webhook_server, worker_lock
 import panel
 from config import ADMIN_IDS, CHANNEL_IDS, WEBHOOK_SECRET, validate_webhook, validate_worker
 
@@ -480,21 +482,24 @@ def register_webhook(url):
         raise max_api.InvalidResponse("MAX не подтвердил подписку")
 
 
-def run_worker():
+def run_worker(*, with_webhook=False):
     validate_worker()
+    if with_webhook:
+        validate_webhook()
     lock_path = Path(database.DB_NAME).with_suffix(".worker.lock")
-    with lock_path.open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise SystemExit("Для этой базы уже работает обработчик розыгрышей") from None
+    with ExitStack() as stack:
+        stack.enter_context(worker_lock(lock_path))
         database.init_db()
         with database.get_connection(write=True) as conn:
             conn.execute("UPDATE outbox SET status='pending',attempts=attempts+1 WHERE status='sending'")
+        http = stack.enter_context(webhook_server()) if with_webhook else None
         stop = threading.Event()
+        serving = False
 
         def shutdown(signum, frame):
             stop.set()
+            if serving:
+                raise KeyboardInterrupt
 
         def loop(work, interval):
             while not stop.is_set():
@@ -505,8 +510,12 @@ def run_worker():
                     log.exception("worker_iteration_failed job=%s", threading.current_thread().name)
                 stop.wait(interval)
 
-        signal.signal(signal.SIGTERM, shutdown)
-        signal.signal(signal.SIGINT, shutdown)
+        signals = [signal.SIGTERM, signal.SIGINT]
+        if os.name == "nt":
+            signals.append(signal.SIGBREAK)
+        for sig in signals:
+            previous = signal.signal(sig, shutdown)
+            stack.callback(signal.signal, sig, previous)
         jobs = (
             ("admin-events", lambda: next_event("admin"), 0.5),
             ("joins", lambda: next_event("join"), 0.5),
@@ -519,8 +528,23 @@ def run_worker():
         )
         threads = [threading.Thread(target=loop, args=(work, interval), name=name)
                    for name, work, interval in jobs]
-        for thread in threads:
-            thread.start()
-        log.info("worker_started")
-        for thread in threads:
-            thread.join()
+        started = []
+        try:
+            for thread in threads:
+                thread.start()
+                started.append(thread)
+            log.info("worker_started")
+            if http:
+                log.info("webhook_listening url=http://127.0.0.1:%s/webhook", http.effective_port)
+                if not stop.is_set():
+                    serving = True
+                    http.run()
+            else:
+                stop.wait()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            serving = False
+            stop.set()
+            for thread in started:
+                thread.join()
