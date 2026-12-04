@@ -1,4 +1,5 @@
 """Opt-in local test tunnel. Never replaces an unrelated MAX subscription."""
+import getpass
 import hashlib
 import json
 import logging
@@ -7,9 +8,12 @@ import queue
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
+import warnings
 from contextlib import contextmanager
+from urllib.parse import urlsplit
 
 import max_api
 import requests
@@ -25,9 +29,17 @@ CALLBACK = re.compile(r"https://" + HOST + r"/webhook")
 def subscriptions():
     response = max_api.request("GET", "/subscriptions")
     rows = max_api.list_field(response, "subscriptions")
-    if any(not isinstance(row.get("url"), str) or not row["url"] for row in rows):
-        raise max_api.InvalidResponse("MAX вернул подписку без адреса")
-    return {row["url"] for row in rows}
+    active = {}
+    for row in rows:
+        url, kinds = row.get("url"), row.get("update_types")
+        if not isinstance(url, str) or not url or (
+            kinds is not None and (not isinstance(kinds, list) or not all(isinstance(k, str) for k in kinds))
+        ):
+            raise max_api.InvalidResponse("MAX вернул неполные данные о подписке")
+        if url in active:
+            raise max_api.InvalidResponse("MAX вернул повторяющиеся адреса подписок")
+        active[url] = sorted(kinds) if kinds is not None else None
+    return active
 
 
 def remove_subscription(url):
@@ -36,25 +48,107 @@ def remove_subscription(url):
         raise max_api.InvalidResponse("MAX не подтвердил снятие тестовой подписки")
 
 
-def load_owned(state, key):
+def load_record(state, key):
     try:
         record = json.loads(state.read_text("utf-8"))
     except FileNotFoundError:
-        return None
-    if isinstance(record, dict) and record.get("bot") == key:
-        url = record.get("url")
-        if isinstance(url, str) and CALLBACK.fullmatch(url):
-            return url
-    return None
+        return {}
+    if not isinstance(record, dict):
+        raise RuntimeError("Не удалось прочитать состояние тестового вебхука")
+    if record.get("bot") != key:
+        if record.get("previous") is not None:
+            raise RuntimeError("Незавершённое переключение привязано к другому тестовому токену")
+        return {}
+    url = record.get("url")
+    if not isinstance(url, str) or not CALLBACK.fullmatch(url):
+        raise RuntimeError("Некорректный сохранённый адрес тестового туннеля")
+    return record
 
 
-def clean_previous(state, key):
-    owned = load_owned(state, key)
+def safe_endpoint(url):
+    if not isinstance(url, str) or not url.isascii() or any(ord(char) <= 32 or ord(char) == 127 for char in url):
+        raise RuntimeError("Неподдерживаемый адрес предыдущего вебхука")
+    p = urlsplit(url)
+    if p.scheme != "https" or not p.hostname or p.username or p.password or p.port is not None or p.query or p.fragment:
+        raise RuntimeError("Неподдерживаемый адрес предыдущего вебхука")
+    return p
+
+
+def ask_for_previous_secret(url, *, recovering=False):
+    parsed = safe_endpoint(url)
+    display = parsed.geturl()
+    if not sys.stdin.isatty() or not sys.stderr.isatty():
+        raise SystemExit("Есть настроенный вебхук. Для изменения запусти бота из терминала.")
+    prompt = (
+        f"Предыдущее переключение не завершилось. Восстановить вебхук {display}?"
+        if recovering
+        else f"У тестового бота есть вебхук {display}. Временно переключить на локальный туннель?"
+    )
+    try:
+        answer = input(prompt + " [д/Н] ")
+        if answer.strip().casefold() not in {"д", "да", "y", "yes"}:
+            raise SystemExit("Подписки MAX оставлены без изменений.")
+        # MAX does not return the previous secret in GET /subscriptions.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            secret = getpass.getpass("Секрет прежнего вебхука (для восстановления; Enter отменяет): ")
+    except (EOFError, KeyboardInterrupt, getpass.GetPassWarning):
+        raise SystemExit("Подписки MAX оставлены без изменений.") from None
+    if not re.fullmatch(r"[A-Za-z0-9_-]{5,256}", secret):
+        raise SystemExit("Секрет не указан или некорректен. Подписки MAX не изменены.")
+    return secret
+
+
+def restore_previous(url, kinds, secret):
+    body = {"url": url, "secret": secret}
+    if kinds is not None:
+        body["update_types"] = kinds
+    result = max_api.request("POST", "/subscriptions", body=body)
+    if result.get("success") is not True:
+        raise max_api.InvalidResponse("MAX не подтвердил восстановление прежней подписки")
+
+
+def rollback_switch(state, temporary, previous, secret):
+    old_url, old_kinds = previous
+    safe_endpoint(old_url)
     active = subscriptions()
-    if active - {owned}:
-        raise RuntimeError("У тестового бота уже настроен другой вебхук. Туннель ничего не заменил.")
+    if active.keys() - {temporary, old_url} or (old_url in active and active[old_url] != old_kinds):
+        raise RuntimeError("Подписки поменялись; автоматическое восстановление отменено")
+    if old_url not in active and secret is None:
+        raise RuntimeError("Для восстановления нужен секрет прежнего вебхука")
+    if temporary in active:
+        remove_subscription(temporary)
+    if old_url not in active:
+        restore_previous(old_url, old_kinds, secret)
+    state.unlink(missing_ok=True)
+    log.info("Предыдущая подписка MAX восстановлена")
+
+
+def prepare_switch(state, key):
+    record = load_record(state, key)
+    owned = record.get("url")
+    active = subscriptions()
+    if record.get("previous") is not None:
+        url, kinds = record["previous"]
+        safe_endpoint(url)
+        if kinds is not None and (not isinstance(kinds, list) or not all(isinstance(k, str) for k in kinds)):
+            raise RuntimeError("Некорректный список событий предыдущего вебхука")
+        if active.keys() - {owned, url} or (url in active and active[url] != kinds):
+            raise RuntimeError("Подписки поменялись; восстановление отменено")
+        if owned not in active and url in active:
+            state.unlink(missing_ok=True)
+        else:
+            secret = None if url in active else ask_for_previous_secret(url, recovering=True)
+            rollback_switch(state, owned, (url, kinds), secret)
+            raise SystemExit("Прежняя подписка восстановлена. Для нового теста запусти бота ещё раз.")
+    foreign = {url: kinds for url, kinds in active.items() if url != owned}
+    if len(foreign) > 1:
+        raise SystemExit("Найдено несколько чужих вебхуков; подписки MAX не изменены.")
+    previous = next(iter(foreign.items()), None)
+    secret = ask_for_previous_secret(previous[0]) if previous else None
     if owned in active:
         remove_subscription(owned)
+    return previous, secret
 
 
 def read_origin(pipe, found):
@@ -96,9 +190,9 @@ def wait_ready(url, process, stop):
     raise RuntimeError("Публичный адрес туннеля не отвечает от имени локального вебхука")
 
 
-def save_owned(state, key, url):
+def save_owned(state, key, url, previous=None):
     temp = state.with_suffix(".tmp")
-    temp.write_text(json.dumps({"bot": key, "url": url}), encoding="utf-8")
+    temp.write_text(json.dumps({"bot": key, "url": url, "previous": previous}), encoding="utf-8")
     temp.replace(state)
 
 
@@ -111,7 +205,7 @@ def dev_tunnel(port, lock_path, stop):
         raise RuntimeError("Установи cloudflared и добавь его в PATH")
     state = lock_path.with_suffix(".dev-webhook.json")
     key = hashlib.sha256(MAX_BOT_TOKEN.encode()).hexdigest()
-    clean_previous(state, key)
+    previous, secret = prepare_switch(state, key)
     if stop.is_set():
         raise RuntimeError("Запуск туннеля остановлен")
 
@@ -132,22 +226,27 @@ def dev_tunnel(port, lock_path, stop):
         reader.start()
         url = wait_origin(process, found, stop) + "/webhook"
         wait_ready(url, process, stop)
-        if subscriptions():
-            raise RuntimeError("За время запуска в MAX появился другой вебхук; он не изменён")
+        expected = dict([previous]) if previous else {}
+        if subscriptions() != expected:
+            raise RuntimeError("За время запуска подписки MAX изменились; они оставлены как есть")
         if stop.is_set():
             raise RuntimeError("Запуск туннеля остановлен")
-        save_owned(state, key, url)
+        save_owned(state, key, url, previous)
         attempted = True
+        if previous:
+            remove_subscription(previous[0])
         register_webhook(url)
         log.info("dev_webhook_registered url=%s", url)
         yield process
     finally:
         try:
-            if attempted and url in subscriptions():
+            if attempted and previous:
+                rollback_switch(state, url, previous, secret)
+            elif attempted and url in subscriptions():
                 remove_subscription(url)
                 state.unlink(missing_ok=True)
         except Exception as error:
-            log.warning("Не удалось снять тестовую подписку; повторим при следующем запуске (%s)",
+            log.warning("Не удалось восстановить подписки MAX; проверь при следующем запуске (%s)",
                         type(error).__name__)
         finally:
             if process.poll() is None:
