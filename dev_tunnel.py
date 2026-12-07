@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 import max_api
 import requests
-from config import MAX_BOT_TOKEN, WEBHOOK_SECRET
+from config import CONFIGURED_WEBHOOK_SECRET, MAX_BOT_TOKEN
 
 log = logging.getLogger(__name__)
 HOST = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com"
@@ -85,7 +85,9 @@ def ask_for_previous_secret(url, *, recovering=False):
         else f"У тестового бота есть вебхук {display}. Временно переключить на локальный туннель?"
     )
     previous_secret = os.getenv("MAX_PREVIOUS_WEBHOOK_SECRET", "")
-    if not previous_secret and WEBHOOK_SECRET:
+    configured_secret = (CONFIGURED_WEBHOOK_SECRET
+                         if re.fullmatch(r"[A-Za-z0-9_-]{5,256}", CONFIGURED_WEBHOOK_SECRET) else "")
+    if not previous_secret and configured_secret:
         prompt += " Если прежний секрет совпадает с MAX_WEBHOOK_SECRET, ответь «да»; иначе «секрет»."
     try:
         answer = input(prompt + " [д/Н/секрет] ")
@@ -93,7 +95,7 @@ def ask_for_previous_secret(url, *, recovering=False):
         if answer not in {"д", "да", "y", "yes", "секрет", "secret"}:
             raise SystemExit("Подписки MAX оставлены без изменений.")
         # MAX does not return the previous secret in GET /subscriptions.
-        secret = (previous_secret or WEBHOOK_SECRET) if answer not in {"секрет", "secret"} else ""
+        secret = (previous_secret or configured_secret) if answer not in {"секрет", "secret"} else ""
         if not secret:
             with warnings.catch_warnings():
                 warnings.simplefilter("error", getpass.GetPassWarning)

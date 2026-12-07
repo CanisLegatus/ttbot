@@ -66,10 +66,35 @@ class AutoStartupTest(unittest.TestCase):
     def test_confirm_reuses_configured_secret_without_second_prompt(self):
         for configured in ("", "existing_secret"):
             with patch.dict(os.environ, {"MAX_PREVIOUS_WEBHOOK_SECRET": configured}), \
-                 patch.object(dev_tunnel, "WEBHOOK_SECRET", "same_secret"), \
+                 patch.object(dev_tunnel, "CONFIGURED_WEBHOOK_SECRET", "same_secret"), \
                  patch("dev_tunnel.sys.stdin.isatty", return_value=True), \
                  patch("dev_tunnel.sys.stderr.isatty", return_value=True), \
                  patch("builtins.input", return_value="да"), \
                  patch("dev_tunnel.getpass.getpass") as ask:
                 self.assertEqual(dev_tunnel.ask_for_previous_secret(URL), configured or "same_secret")
                 ask.assert_not_called()
+
+
+    def test_tunnel_generates_secret_without_misusing_it_for_an_old_hook(self):
+        for configured in ("", "too-short", "s" * 32):
+            with self.subTest(configured=bool(configured)):
+                env = dict(os.environ, MAX_WEBHOOK_URL="", DEV_TUNNEL="", MAX_WEBHOOK_SECRET=configured)
+                script = (
+                    "import config, dev_tunnel, service, webhook; "
+                    "config.validate_webhook(); "
+                    "assert config.WEBHOOK_SECRET == service.WEBHOOK_SECRET == webhook.WEBHOOK_SECRET; "
+                    "assert dev_tunnel.CONFIGURED_WEBHOOK_SECRET == config.CONFIGURED_WEBHOOK_SECRET; "
+                    "assert config.WEBHOOK_SECRET == config.CONFIGURED_WEBHOOK_SECRET "
+                    "if len(config.CONFIGURED_WEBHOOK_SECRET) == 32 else len(config.WEBHOOK_SECRET) == 64"
+                )
+                subprocess.run([sys.executable, "-c", script], cwd=ROOT, env=env,
+                               capture_output=True, timeout=8, check=True)
+
+    def test_fixed_address_does_not_invent_new_secret(self):
+        env = dict(os.environ, MAX_WEBHOOK_URL=URL, MAX_WEBHOOK_SECRET="", DEV_TUNNEL="")
+        result = subprocess.run(
+            [sys.executable, "-c", "from config import validate_webhook; validate_webhook()"],
+            cwd=ROOT, env=env, capture_output=True, timeout=8,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"MAX_WEBHOOK_SECRET", result.stderr)

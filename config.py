@@ -1,5 +1,6 @@
 import os
 import re
+import secrets
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -17,7 +18,12 @@ MAX_BOT_TOKEN = (DEV_TOKEN or PROD_TOKEN) if DEV_TUNNEL else PROD_TOKEN
 MAX_API_BASE = "https://platform-api2.max.ru"
 ADMIN_IDS = frozenset(os.getenv("ADMIN_IDS", "").replace(",", " ").split())
 CHANNEL_IDS = frozenset(os.getenv("MAX_CHANNEL_IDS", "").replace(",", " ").split())
-WEBHOOK_SECRET = os.getenv("MAX_WEBHOOK_SECRET", "")
+CONFIGURED_WEBHOOK_SECRET = os.getenv("MAX_WEBHOOK_SECRET", "")
+_SECRET_PATTERN = r"[A-Za-z0-9_-]{32,256}"
+WEBHOOK_SECRET = CONFIGURED_WEBHOOK_SECRET
+if DEV_TUNNEL and not re.fullmatch(_SECRET_PATTERN, WEBHOOK_SECRET):
+    # The temporary subscription and the local receiver share this process.
+    WEBHOOK_SECRET = secrets.token_hex(32)
 DISPLAY_TZ = ZoneInfo(os.getenv("GIVEAWAY_TIMEZONE", "Europe/Moscow"))
 COMMENTS_ENABLED = os.getenv("MAX_COMMENTS_ENABLED", "0") == "1"
 DB_PATH = ROOT / (
@@ -27,7 +33,7 @@ DB_PATH = ROOT / (
 
 
 def validate_webhook():
-    if not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", WEBHOOK_SECRET):
+    if not re.fullmatch(_SECRET_PATTERN, WEBHOOK_SECRET):
         raise RuntimeError("MAX_WEBHOOK_SECRET должен содержать 32–256 символов A–Z, a–z, 0–9, _ или -")
 
 
