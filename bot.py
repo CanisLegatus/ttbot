@@ -7,6 +7,12 @@ import secrets
 import time
 from datetime import datetime
 
+if __name__ == "__main__":
+    from startup_dependencies import ensure_dependencies
+
+    ensure_dependencies()
+
+
 import max_api
 import panel
 from config import ADMIN_IDS, CHANNEL_IDS, COMMENTS_ENABLED, DISPLAY_TZ
