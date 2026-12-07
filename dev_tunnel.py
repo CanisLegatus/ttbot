@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import warnings
+from collections import deque
 from contextlib import contextmanager
 from urllib.parse import urlsplit
 
@@ -159,9 +160,15 @@ def prepare_switch(state, key):
     return previous, secret
 
 
-def read_origin(pipe, found):
+class TunnelStartupError(RuntimeError):
+    pass
+
+
+def read_origin(pipe, found, diagnostics=None):
     for line in pipe:
         field = line.strip()
+        if field and diagnostics is not None:
+            diagnostics.append(field[:1000])
         match = BANNER.search(field)
         origin = match.group(1) if match else field
         if ORIGIN.fullmatch(origin) and found.empty():
@@ -226,14 +233,31 @@ def dev_tunnel(port, lock_path, stop):
         creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
     )
     reader = None
+    diagnostics = deque(maxlen=16)
     url = None
     attempted = False
     try:
         found = queue.Queue(maxsize=1)
-        reader = threading.Thread(target=read_origin, args=(process.stdout, found), daemon=True)
+        reader = threading.Thread(target=read_origin, args=(process.stdout, found, diagnostics), daemon=True)
         reader.start()
-        url = wait_origin(process, found, stop) + "/webhook"
-        wait_ready(url, process, stop)
+        try:
+            url = wait_origin(process, found, stop) + "/webhook"
+            wait_ready(url, process, stop)
+        except RuntimeError as error:
+            code = process.poll()
+            if code is not None:
+                reader.join(timeout=1)
+            lines = diagnostics.copy()
+            detail = "\n".join(list(lines)[-8:])
+            for value in (MAX_BOT_TOKEN, CONFIGURED_WEBHOOK_SECRET,
+                          os.getenv("MAX_PREVIOUS_WEBHOOK_SECRET", "")):
+                if value:
+                    detail = detail.replace(value, "[скрыто]")
+            detail = "".join(c if c.isprintable() or c == "\n" else "?" for c in detail)
+            message = str(error) + (f" (код выхода {code})" if code is not None else "")
+            if detail:
+                message += "\nПоследние сообщения cloudflared:\n" + detail
+            raise TunnelStartupError(message) from None
         expected = dict([previous]) if previous else {}
         if subscriptions() != expected:
             raise RuntimeError("За время запуска подписки MAX изменились; они оставлены как есть")

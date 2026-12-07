@@ -30,6 +30,22 @@ class TunnelTest(unittest.TestCase):
         self.assertEqual(output.get_nowait() + "/webhook", URL)
         self.assertTrue(output.empty())
 
+    def test_failed_process_reports_diagnostics_without_secrets_or_registration(self):
+        process = Mock(stdout=io.StringIO("ERR could not resolve api.trycloudflare.com token=private-bot-token\n"))
+        process.poll.return_value = 1
+        with patch("dev_tunnel.shutil.which", return_value="cloudflared"), \
+             patch("dev_tunnel.subprocess.Popen", return_value=process), \
+             patch("dev_tunnel.subscriptions", return_value={}), \
+             patch("dev_tunnel.MAX_BOT_TOKEN", "private-bot-token"), \
+             patch("service.register_webhook") as register:
+            with self.assertRaises(dev_tunnel.TunnelStartupError) as error:
+                with dev_tunnel.dev_tunnel(8080, self.lock, self.stop):
+                    self.fail("Exited child was treated as ready")
+        self.assertIn("код выхода 1", str(error.exception))
+        self.assertIn("could not resolve api.trycloudflare.com", str(error.exception))
+        self.assertNotIn("private-bot-token", str(error.exception))
+        register.assert_not_called()
+
     def test_refuses_foreign_subscription_without_starting_child(self):
         with patch("dev_tunnel.shutil.which", return_value="cloudflared"), \
              patch("dev_tunnel.subscriptions", return_value={FOREIGN: None}), \

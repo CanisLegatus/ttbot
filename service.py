@@ -542,9 +542,12 @@ def run_worker(*, with_webhook=False):
         if with_webhook and WEBHOOK_URL:
             ensure_fixed_webhook(WEBHOOK_URL)
         if DEV_TUNNEL:
-            from dev_tunnel import dev_tunnel
+            from dev_tunnel import TunnelStartupError, dev_tunnel
 
-            tunnel = stack.enter_context(dev_tunnel(http.effective_port, lock_path, stop))
+            try:
+                tunnel = stack.enter_context(dev_tunnel(http.effective_port, lock_path, stop))
+            except TunnelStartupError as error:
+                raise SystemExit(str(error)) from None
         if stop.is_set():
             return
         jobs = (
