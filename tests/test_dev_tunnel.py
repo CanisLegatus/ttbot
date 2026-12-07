@@ -110,7 +110,7 @@ class TunnelTest(unittest.TestCase):
              patch("dev_tunnel.subscriptions", side_effect=[old, old, {URL: None}]), \
              patch("dev_tunnel.sys.stdin.isatty", return_value=True), \
              patch("dev_tunnel.sys.stderr.isatty", return_value=True), \
-             patch("builtins.input", return_value="Да"), \
+             patch("builtins.input", return_value="секрет"), \
              patch("dev_tunnel.getpass.getpass", return_value="previous_secret"), \
              patch("service.register_webhook", calls.register), \
              patch("dev_tunnel.max_api.request", calls.api):

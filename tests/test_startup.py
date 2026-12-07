@@ -139,7 +139,7 @@ class StartupTest(unittest.TestCase):
 
     def test_tunnel_mode_starts_local_receiver_before_registration(self):
         dev_db = self.db.with_name("dev.db")
-        env = dict(self.env, DEV_TUNNEL="1", MAX_DEV_BOT_TOKEN="different-test-token",
+        env = dict(self.env, DEV_TUNNEL="", MAX_WEBHOOK_URL="", MAX_DEV_BOT_TOKEN="different-test-token",
                    GIVEAWAY_DEV_DB_PATH=str(dev_db))
         script = """
 import runpy

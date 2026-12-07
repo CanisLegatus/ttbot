@@ -16,7 +16,7 @@ import bot
 import database
 from runtime import webhook_server, worker_lock
 import panel
-from config import ADMIN_IDS, CHANNEL_IDS, DEV_TUNNEL, WEBHOOK_SECRET, validate_webhook, validate_worker
+from config import ADMIN_IDS, CHANNEL_IDS, DEV_TUNNEL, WEBHOOK_SECRET, WEBHOOK_URL, validate_webhook, validate_worker
 
 log = logging.getLogger(__name__)
 EIGHT_HOURS = 8 * 3600
@@ -467,13 +467,17 @@ def metrics():
     return result
 
 
-def register_webhook(url):
-    validate_worker()
-    validate_webhook()
+def validate_webhook_url(url):
     parsed = urlsplit(url)
     if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
             or parsed.port is not None or parsed.path != "/webhook" or parsed.query or parsed.fragment):
         raise ValueError("Укажи URL вида https://example.org/webhook без порта и параметров")
+
+
+def register_webhook(url):
+    validate_worker()
+    validate_webhook()
+    validate_webhook_url(url)
     result = max_api.request("POST", "/subscriptions", body={
         "url": url, "secret": WEBHOOK_SECRET,
         "update_types": ["bot_started", "message_created", "message_callback"],
@@ -482,12 +486,28 @@ def register_webhook(url):
         raise max_api.InvalidResponse("MAX не подтвердил подписку")
 
 
+def ensure_fixed_webhook(url):
+    from dev_tunnel import subscriptions
+
+    validate_webhook_url(url)
+    active = subscriptions()
+    if url in active:
+        log.info("Вебхук MAX уже зарегистрирован: %s", url)
+        return
+    if active:
+        raise RuntimeError("У бота уже настроен другой вебхук MAX. Подписки не изменены.")
+    register_webhook(url)
+    log.info("Вебхук MAX зарегистрирован: %s", url)
+
+
 def run_worker(*, with_webhook=False):
     validate_worker()
     if DEV_TUNNEL and not with_webhook:
         raise SystemExit("DEV_TUNNEL запускается командой python bot.py без аргументов")
     if with_webhook:
         validate_webhook()
+        if WEBHOOK_URL:
+            validate_webhook_url(WEBHOOK_URL)
     lock_path = Path(database.DB_NAME).with_suffix(".worker.lock")
     with ExitStack() as stack:
         stack.enter_context(worker_lock(lock_path))
@@ -517,8 +537,10 @@ def run_worker(*, with_webhook=False):
         for sig in signals:
             previous = signal.signal(sig, shutdown)
             stack.callback(signal.signal, sig, previous)
-        http, http_thread = stack.enter_context(webhook_server(background=DEV_TUNNEL)) if with_webhook else (None, None)
+        http, http_thread = stack.enter_context(webhook_server(background=bool(DEV_TUNNEL or WEBHOOK_URL))) if with_webhook else (None, None)
         tunnel = None
+        if with_webhook and WEBHOOK_URL:
+            ensure_fixed_webhook(WEBHOOK_URL)
         if DEV_TUNNEL:
             from dev_tunnel import dev_tunnel
 
@@ -547,6 +569,10 @@ def run_worker(*, with_webhook=False):
                 while not stop.wait(0.25):
                     if tunnel.poll() is not None or not http_thread.is_alive():
                         raise RuntimeError("Тестовый туннель или приёмник остановился")
+            elif http_thread is not None:
+                while not stop.wait(0.25):
+                    if not http_thread.is_alive():
+                        raise RuntimeError("Приёмник вебхука остановился")
             elif http:
                 log.info("webhook_listening url=http://127.0.0.1:%s/webhook", http.effective_port)
                 if not stop.is_set():

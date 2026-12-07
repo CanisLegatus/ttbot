@@ -7,3 +7,5 @@ __pycache__/
 
 *.dev-webhook.json
 *.dev-webhook.tmp
+
+.ttbot-tools/

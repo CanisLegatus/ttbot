@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 import max_api
 import requests
-from config import MAX_BOT_TOKEN
+from config import MAX_BOT_TOKEN, WEBHOOK_SECRET
 
 log = logging.getLogger(__name__)
 HOST = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com"
@@ -84,14 +84,20 @@ def ask_for_previous_secret(url, *, recovering=False):
         if recovering
         else f"У тестового бота есть вебхук {display}. Временно переключить на локальный туннель?"
     )
+    previous_secret = os.getenv("MAX_PREVIOUS_WEBHOOK_SECRET", "")
+    if not previous_secret and WEBHOOK_SECRET:
+        prompt += " Если прежний секрет совпадает с MAX_WEBHOOK_SECRET, ответь «да»; иначе «секрет»."
     try:
-        answer = input(prompt + " [д/Н] ")
-        if answer.strip().casefold() not in {"д", "да", "y", "yes"}:
+        answer = input(prompt + " [д/Н/секрет] ")
+        answer = answer.strip().casefold()
+        if answer not in {"д", "да", "y", "yes", "секрет", "secret"}:
             raise SystemExit("Подписки MAX оставлены без изменений.")
         # MAX does not return the previous secret in GET /subscriptions.
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", getpass.GetPassWarning)
-            secret = getpass.getpass("Секрет прежнего вебхука (для восстановления; Enter отменяет): ")
+        secret = (previous_secret or WEBHOOK_SECRET) if answer not in {"секрет", "secret"} else ""
+        if not secret:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                secret = getpass.getpass("Секрет прежнего вебхука (для восстановления; Enter отменяет): ")
     except (EOFError, KeyboardInterrupt, getpass.GetPassWarning):
         raise SystemExit("Подписки MAX оставлены без изменений.") from None
     if not re.fullmatch(r"[A-Za-z0-9_-]{5,256}", secret):
@@ -200,16 +206,16 @@ def save_owned(state, key, url, previous=None):
 def dev_tunnel(port, lock_path, stop):
     from service import register_webhook
 
-    binary = shutil.which("cloudflared")
-    if not binary:
-        raise RuntimeError("Установи cloudflared и добавь его в PATH")
     state = lock_path.with_suffix(".dev-webhook.json")
     key = hashlib.sha256(MAX_BOT_TOKEN.encode()).hexdigest()
     previous, secret = prepare_switch(state, key)
     if stop.is_set():
         raise RuntimeError("Запуск туннеля остановлен")
 
-    private_keys = {"MAX_BOT_TOKEN", "MAX_DEV_BOT_TOKEN", "MAX_WEBHOOK_SECRET"}
+    from tunnel_binary import bundled_cloudflared
+
+    binary = shutil.which("cloudflared") or bundled_cloudflared()
+    private_keys = {"MAX_BOT_TOKEN", "MAX_DEV_BOT_TOKEN", "MAX_WEBHOOK_SECRET", "MAX_PREVIOUS_WEBHOOK_SECRET"}
     child_env = {name: val for name, val in os.environ.items() if name.upper() not in private_keys}
     process = subprocess.Popen(
         [binary, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"],
