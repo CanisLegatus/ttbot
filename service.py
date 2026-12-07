@@ -16,7 +16,7 @@ import bot
 import database
 from runtime import webhook_server, worker_lock
 import panel
-from config import ADMIN_IDS, CHANNEL_IDS, DEV_TUNNEL, WEBHOOK_SECRET, WEBHOOK_URL, validate_webhook, validate_worker
+from config import ADMIN_IDS, CHANNEL_IDS, DEV_POLLING, WEBHOOK_SECRET, WEBHOOK_URL, validate_webhook, validate_worker
 
 log = logging.getLogger(__name__)
 EIGHT_HOURS = 8 * 3600
@@ -487,10 +487,8 @@ def register_webhook(url):
 
 
 def ensure_fixed_webhook(url):
-    from dev_tunnel import subscriptions
-
     validate_webhook_url(url)
-    active = subscriptions()
+    active = max_api.subscriptions()
     if url in active:
         log.info("Вебхук MAX уже зарегистрирован: %s", url)
         return
@@ -502,9 +500,9 @@ def ensure_fixed_webhook(url):
 
 def run_worker(*, with_webhook=False):
     validate_worker()
-    if DEV_TUNNEL and not with_webhook:
-        raise SystemExit("DEV_TUNNEL запускается командой python bot.py без аргументов")
-    if with_webhook:
+    if DEV_POLLING and not with_webhook:
+        raise SystemExit("Локальный режим запускается командой python bot.py без аргументов")
+    if with_webhook and not DEV_POLLING:
         validate_webhook()
         if WEBHOOK_URL:
             validate_webhook_url(WEBHOOK_URL)
@@ -515,12 +513,9 @@ def run_worker(*, with_webhook=False):
         with database.get_connection(write=True) as conn:
             conn.execute("UPDATE outbox SET status='pending',attempts=attempts+1 WHERE status='sending'")
         stop = threading.Event()
-        serving = False
 
         def shutdown(signum, frame):
             stop.set()
-            if serving:
-                raise KeyboardInterrupt
 
         def loop(work, interval):
             while not stop.is_set():
@@ -537,17 +532,15 @@ def run_worker(*, with_webhook=False):
         for sig in signals:
             previous = signal.signal(sig, shutdown)
             stack.callback(signal.signal, sig, previous)
-        http, http_thread = stack.enter_context(webhook_server(background=bool(DEV_TUNNEL or WEBHOOK_URL))) if with_webhook else (None, None)
-        tunnel = None
-        if with_webhook and WEBHOOK_URL:
-            ensure_fixed_webhook(WEBHOOK_URL)
-        if DEV_TUNNEL:
-            from dev_tunnel import TunnelStartupError, dev_tunnel
-
-            try:
-                tunnel = stack.enter_context(dev_tunnel(http.effective_port, lock_path, stop))
-            except TunnelStartupError as error:
-                raise SystemExit(str(error)) from None
+        http_thread = None
+        poller = None
+        if with_webhook:
+            if DEV_POLLING:
+                from polling import Poller
+                poller = Poller()
+            else:
+                _, http_thread = stack.enter_context(webhook_server(background=True))
+                ensure_fixed_webhook(WEBHOOK_URL)
         if stop.is_set():
             return
         jobs = (
@@ -568,25 +561,17 @@ def run_worker(*, with_webhook=False):
                 thread.start()
                 started.append(thread)
             log.info("worker_started")
-            if tunnel is not None:
-                while not stop.wait(0.25):
-                    if tunnel.poll() is not None or not http_thread.is_alive():
-                        raise RuntimeError("Тестовый туннель или приёмник остановился")
+            if poller is not None:
+                poller.run(stop)
             elif http_thread is not None:
                 while not stop.wait(0.25):
                     if not http_thread.is_alive():
                         raise RuntimeError("Приёмник вебхука остановился")
-            elif http:
-                log.info("webhook_listening url=http://127.0.0.1:%s/webhook", http.effective_port)
-                if not stop.is_set():
-                    serving = True
-                    http.run()
             else:
                 stop.wait()
         except KeyboardInterrupt:
             pass
         finally:
-            serving = False
             stop.set()
             for thread in started:
                 thread.join()

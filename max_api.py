@@ -53,6 +53,17 @@ def list_field(data, key):
     return values
 
 
+def subscriptions():
+    rows = list_field(request("GET", "/subscriptions"), "subscriptions")
+    urls = []
+    for row in rows:
+        url = row.get("url")
+        if not isinstance(url, str) or not url:
+            raise InvalidResponse("MAX вернул подписку без адреса")
+        urls.append(url)
+    return urls
+
+
 def post_id(data):
     message = data.get("message")
     body = message.get("body") if isinstance(message, dict) else None

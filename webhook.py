@@ -28,7 +28,7 @@ def identify_event(update, body):
     return kind + ":" + hashlib.sha256(body.encode()).hexdigest()
 
 
-def accept_update(update):
+def persist_update(conn, update):
     kind = update.get("update_type")
     if kind not in EVENT_TYPES:
         return
@@ -37,11 +37,16 @@ def accept_update(update):
     lane = "join" if kind == "message_callback" and isinstance(payload, str) and payload.startswith("join_giveaway:") else "admin"
     body = json.dumps(update, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     key = identify_event(update, body)
-    with get_connection(write=True) as conn:
-        conn.execute("""
-            INSERT INTO inbox (event_key,body,received_at,lane) VALUES (?,?,?,?)
-            ON CONFLICT(event_key) DO NOTHING
-        """, (key, body, int(time.time()), lane))
+    conn.execute("""
+        INSERT INTO inbox (event_key,body,received_at,lane) VALUES (?,?,?,?)
+        ON CONFLICT(event_key) DO NOTHING
+    """, (key, body, int(time.time()), lane))
+
+
+def accept_update(update):
+    if update.get("update_type") in EVENT_TYPES:
+        with get_connection(write=True) as conn:
+            persist_update(conn, update)
 
 
 def application(environ, start_response):
