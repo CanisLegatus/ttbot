@@ -18,10 +18,11 @@ def remember_chat(conn, user_id, chat_id):
         """, (user_id, str(chat_id)))
 
 
-def show(conn, user_id, text, rows=(), *, context="screen"):
+def show(conn, user_id, text, rows=(), *, context="screen",
+         replace_on_context_change=False, move_to_bottom=False):
     revision = secrets.token_urlsafe(12)
     encoded_rows = [
-        [dict(item, payload=f"ui:{revision}:{item['payload']}") for item in row]
+        [dict(item, payload=f"ui:{revision}:{item['payload']}") if "payload" in item else item for item in row]
         for row in rows
     ]
     body = {
@@ -29,11 +30,17 @@ def show(conn, user_id, text, rows=(), *, context="screen"):
         "notify": False,
         "attachments": [{"type": "inline_keyboard", "payload": {"buttons": encoded_rows}}],
     }
+    if replace_on_context_change:
+        conn.execute("""
+            UPDATE panels SET mid=NULL,creating_revision=NULL,edited_at=0,move_to_bottom=0
+            WHERE user_id=? AND context IS NOT ?
+        """, (user_id, context))
     conn.execute("""
-        INSERT INTO panels(user_id,revision,context,body,dirty) VALUES (?,?,?,?,1)
+        INSERT INTO panels(user_id,revision,context,body,dirty,move_to_bottom) VALUES (?,?,?,?,1,?)
         ON CONFLICT(user_id) DO UPDATE SET revision=excluded.revision,context=excluded.context,
-            body=excluded.body,callback_id=NULL,dirty=1,attempts=0,next_attempt=0,error=NULL
-    """, (user_id, revision, context, json.dumps(body, ensure_ascii=False)))
+            body=excluded.body,callback_id=NULL,dirty=1,attempts=0,next_attempt=0,error=NULL,
+            move_to_bottom=MAX(panels.move_to_bottom,excluded.move_to_bottom)
+    """, (user_id, revision, context, json.dumps(body, ensure_ascii=False), int(move_to_bottom)))
 
 
 def active(conn, user_id, callback_mid, payload):

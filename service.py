@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import random
+import re
 import signal
 import threading
 import time
@@ -17,6 +18,7 @@ import database
 from runtime import webhook_server, worker_lock
 import panel
 from config import ADMIN_IDS, CHANNEL_IDS, DEV_POLLING, WEBHOOK_SECRET, WEBHOOK_URL, validate_webhook, validate_worker
+from webhook import participation_link
 
 log = logging.getLogger(__name__)
 EIGHT_HOURS = 8 * 3600
@@ -45,16 +47,22 @@ def wait_before_retry(attempt, error=None):
 def next_event(lane):
     with database.get_connection() as conn:
         row = conn.execute("""
-            SELECT * FROM inbox WHERE lane=? AND status='pending' AND next_attempt<=?
+            SELECT e.* FROM inbox e WHERE e.lane=? AND e.status='pending' AND e.next_attempt<=?
+              AND (e.lane!='admin' OR NOT EXISTS (
+                  SELECT 1 FROM inbox older WHERE older.lane=e.lane AND older.actor=e.actor
+                  AND older.status='pending' AND older.id<e.id))
             ORDER BY id LIMIT 1
         """, (lane, bot.now())).fetchone()
     if row is None:
         return False
     update = json.loads(row["body"])
+    link_token = participation_link(update)
     if update.get("update_type") == "message_callback":
         log.info("button_received event=%s route=%s", row["id"], lane)
+    event_token = bot.join_event.set(row["id"] if lane == "join" else None)
+    receipt = bot.join_received.set(row["received_at"] if lane == "join" else None)
     try:
-        if lane == "join":
+        if lane == "join" and not link_token:
             with database.get_connection(write=True) as conn:
                 bot.queue_join_progress(conn, row["id"], update)
         prepared = bot.prepare_update(update)
@@ -63,14 +71,31 @@ def next_event(lane):
             conn.execute("UPDATE inbox SET status='done', body=NULL, error=NULL WHERE id=?", (row["id"],))
     except Exception as error:
         attempt = row["attempts"] + 1
-        terminal = attempt >= 8 or (lane == "join" and bot.now() - row["received_at"] >= 300)
+        api_error = isinstance(error, (requests.RequestException, max_api.InvalidResponse))
+        terminal = (attempt >= 8 or (lane == "join" and bot.now() - row["received_at"] >= 300)
+                    or bool(link_token and api_error))
         with database.get_connection(write=True) as conn:
             conn.execute("""
                 UPDATE inbox SET status=?, attempts=?, next_attempt=?, error=? WHERE id=?
             """, ("failed" if terminal else "pending", attempt, bot.now() + wait_before_retry(attempt, error),
                   error_code(error), row["id"]))
+            if terminal and lane == "admin" and row["actor"] in ADMIN_IDS and update.get("update_type") == "message_created":
+                pending = bot.draft(conn, row["actor"])
+                if pending:
+                    conn.execute("""
+                        UPDATE inbox SET status='failed', error='resend_draft_input'
+                        WHERE lane='admin' AND actor=? AND id>? AND status='pending'
+                        AND json_extract(body,'$.update_type')='message_created'
+                        AND json_extract(body,'$.message.body.text') NOT LIKE '/%'
+                    """, (row["actor"], row["id"]))
+                    bot.draft_screen(conn, row["id"], row["actor"], pending["nonce"], pending["step"],
+                                     json.loads(pending["data"]), error="Ответ не сохранён. Введи поле ещё раз.",
+                                     move_to_bottom=True)
             callback = update.get("callback")
-            if terminal and isinstance(callback, dict):
+            if terminal and link_token:
+                bot.apply_link_join(conn, row["id"], update, link_token,
+                                    ("Не удалось проверить участие. Попробуй ещё раз.", False))
+            elif terminal and isinstance(callback, dict):
                 text = "Не удалось обработать запрос. Попробуй ещё раз."
                 if lane == "join" and isinstance(callback.get("user"), dict) and isinstance(callback.get("payload"), str):
                     bot.join_answer(conn, row["id"], update, text)
@@ -78,25 +103,31 @@ def next_event(lane):
                     bot.answer(conn, row["id"], callback.get("callback_id"), text)
         log.warning("event_failed event=%s lane=%s attempt=%s terminal=%s error=%s",
                     row["id"], lane, attempt, terminal, error_code(error))
+    finally:
+        bot.join_event.reset(event_token)
+        bot.join_received.reset(receipt)
     return True
 
 
 def preflight(row):
-    channel = row["chat_id"]
-    if CHANNEL_IDS and channel not in CHANNEL_IDS:
-        raise ValueError("Channel is outside the allowlist")
-    chat = max_api.request("GET", f"/chats/{channel}")
-    if chat.get("type") != "channel":
-        raise ValueError("Publication destination is not a channel")
-    member = max_api.request("GET", f"/chats/{channel}/members/me")
+    chat_id = row["chat_id"]
+    if CHANNEL_IDS and chat_id not in CHANNEL_IDS:
+        raise ValueError("Группы или канала нет в списке разрешённых")
+    chat = max_api.request("GET", f"/chats/{chat_id}")
+    chat_type = chat.get("type")
+    if chat_type not in {"chat", "channel"}:
+        raise ValueError("Для публикации укажи группу или канал MAX")
+    if row["require_comment"] and chat_type != "channel":
+        raise ValueError("Проверка комментариев доступна только для каналов")
+    member = max_api.request("GET", f"/chats/{chat_id}/members/me")
     if not (member.get("is_admin") or member.get("is_owner")):
-        raise ValueError("Bot is not a channel administrator")
+        raise ValueError("Добавь бота в администраторы группы или канала")
     if not member.get("is_owner"):
         permissions = member.get("permissions") or []
-        if not {"write", "post_edit_delete_message"}.intersection(permissions):
-            raise ValueError("Bot lacks write permission")
+        if chat_type == "channel" and not {"write", "post_edit_delete_message"}.intersection(permissions):
+            raise ValueError("Дай боту право публиковать посты")
         if row["require_comment"] and "read_all_messages" not in permissions:
-            raise ValueError("Bot lacks read_all_messages permission")
+            raise ValueError("Дай боту право читать все сообщения для проверки комментариев")
 
 
 def publication_state(row, status, *, error=None, delay=0, notify=False):
@@ -107,38 +138,50 @@ def publication_state(row, status, *, error=None, delay=0, notify=False):
         """, (status, error, bot.now() + delay, ident))
         if notify:
             if status == "publication_uncertain":
-                text = f"Ответ MAX о публикации №{ident} потерялся. Ищу пост в канале."
+                text = f"Ответ MAX о публикации №{ident} потерялся. Ищу сообщение по ID чата."
                 action = ("Проверить снова", f"recover_publication:{ident}")
             else:
                 text = f"Публикация розыгрыша №{ident} отклонена ({error})."
-                action = ("Повторить", f"retry_publication:{ident}")
-            publication_feedback(conn, ident, text, action, keep_waiting=status == "publication_uncertain")
+                action = ("Повторить", f"retry_publication:{ident}") if row["end_at"] > bot.now() else None
+            publication_feedback(conn, row, text, action, keep_waiting=status == "publication_uncertain")
     log.warning("publication_state giveaway=%s status=%s error=%s", ident, status, error)
 
 
-def publication_feedback(conn, ident, text, action=None, *, keep_waiting=False):
+def publication_feedback(conn, row, text, action=None, *, keep_waiting=False):
+    ident = row["id"]
     context = f"publication:{ident}"
-    for recipient in conn.execute("SELECT user_id FROM panels WHERE context=?", (context,)).fetchall():
-        user_id = recipient["user_id"]
+    text = f"{row['title']}\n{text}"
+    recipients = {item["user_id"] for item in conn.execute("SELECT user_id FROM panels WHERE context=?", (context,))}
+    for user_id in recipients:
         bot.respond(conn, None, user_id, text, panel.buttons(action) if action else (),
                     context=context if keep_waiting else "screen")
+    owner = row["owner_id"]
+    if owner:
+        buttons = []
+        if action:
+            name = action[1].partition(":")[0]
+            command = {"recover_publication": "recover", "retry_publication": "retry_publication"}.get(name)
+            if command:
+                buttons = panel.buttons((action[0], f"publication_notice:{command}:{ident}"))
+        database.enqueue(conn, f"publication-notice:{ident}:{time.time_ns()}", owner, bot.message(text, buttons))
 
 
-def activate(row, mid):
+def activate(row, mid, url=None):
     ident = row["id"]
     with database.get_connection(write=True) as conn:
         cursor = conn.execute("""
-            UPDATE giveaways SET post_id=?, active=1,
+            UPDATE giveaways SET post_id=?,post_url=?, active=1,
                 status=CASE WHEN end_at IS NULL THEN 'needs_deadline' ELSE 'open' END,
                 error=NULL, next_attempt=0, recovery_mid=NULL
             WHERE id=? AND status IN ('publishing','publication_uncertain','needs_post','needs_deadline')
                 AND recovery_mid IS ?
-        """, (mid, ident, row["recovery_mid"]))
+        """, (mid, url if isinstance(url,str) and url.startswith("https://max.ru/") else None, ident, row["recovery_mid"]))
         if cursor.rowcount:
-            publication_feedback(
-                conn, ident, f"🎉 Розыгрыш №{ident} опубликован!\n\n"
-                f"ID поста сохранён: {mid}\nПроверь публикацию в канале MAX.",
-            )
+            destination = f"Чат: {row['chat_id']}\nID сообщения: {mid}"
+            if isinstance(url, str) and url.startswith("https://max.ru/"):
+                destination = url
+            text = f"🎉 Розыгрыш №{ident} опубликован!\n\n{destination}"
+            publication_feedback(conn, row, text)
     if cursor.rowcount:
         log.info("publication_confirmed giveaway=%s", ident)
 
@@ -149,10 +192,12 @@ def publish(row):
         return
     try:
         preflight(row)
+        body = bot.publication_payload(row, max_api.bot_username())
     except Exception as error:
         code = response_status(error)
         if isinstance(error, ValueError) or code in {400, 403, 404} or row["attempts"] >= 7:
-            publication_state(row, "publication_failed", error=error_code(error), notify=True)
+            reason = str(error) if isinstance(error, ValueError) else error_code(error)
+            publication_state(row, "publication_failed", error=reason, notify=True)
         else:
             publication_state(row, "pending_publication", error=error_code(error),
                               delay=wait_before_retry(row["attempts"] + 1, error))
@@ -166,7 +211,7 @@ def publish(row):
         """, (bot.now(), row["id"]))
     try:
         data = max_api.request("POST", "/messages", params={"chat_id": row["chat_id"]},
-                               body=bot.publication_payload(row))
+                               body=body)
         mid = max_api.post_id(data)
     except Exception as error:
         code = response_status(error)
@@ -178,16 +223,19 @@ def publish(row):
         else:
             publication_state(row, "publication_uncertain", error=error_code(error), delay=5, notify=True)
         return
-    activate(row, mid)
+    activate(row, mid, data["message"].get("url"))
 
 
 def matches_post(row, source):
     recipient = source.get("recipient") or {}
     body = source.get("body") or {}
-    if recipient.get("chat_type") != "channel" or str(recipient.get("chat_id")) != row["chat_id"]:
+    if recipient.get("chat_type") not in {"chat", "channel"} or str(recipient.get("chat_id")) != row["chat_id"]:
         return False
+    token = row["join_token"]
+    link = rf"https://max\.ru/[A-Za-z0-9_-]+\?start=giveaway_{re.escape(token)}" if token else None
     return any(
-        button.get("type") == "callback" and button.get("payload") == f"join_giveaway:{row['id']}"
+        (button.get("type") == "callback" and button.get("payload") == f"join_giveaway:{row['id']}")
+        or (button.get("type") == "link" and link and re.fullmatch(link, button.get("url") or ""))
         for attachment in (body.get("attachments") or []) if attachment.get("type") == "inline_keyboard"
         for group in ((attachment.get("payload") or {}).get("buttons") or [])
         for button in group
@@ -198,19 +246,19 @@ def find_publication(row):
     if row["recovery_mid"]:
         data = max_api.request("GET", "/messages", params={"message_ids": row["recovery_mid"]})
         matches = [post for post in max_api.list_field(data, "messages") if matches_post(row, post)]
-        return max_api.post_id({"message": matches[0]}) if len(matches) == 1 else None
+        return matches[0] if len(matches) == 1 else None
     lower = max(0, (row["publication_started"] - 10) * 1000)
-    found = set()
+    found = {}
     params = {"chat_id": row["chat_id"], "to": lower, "count": 100}
     for _ in range(10):
         posts = max_api.list_field(max_api.request("GET", "/messages", params=params), "messages")
         for post in posts:
             if matches_post(row, post):
-                found.add(max_api.post_id({"message": post}))
+                found[max_api.post_id({"message": post})] = post
         if len(found) > 1:
             raise max_api.InvalidResponse("Multiple matching publications")
         if len(posts) < 100:
-            return next(iter(found), None)
+            return next(iter(found.values()), None)
         timestamps = [post.get("timestamp") for post in posts]
         if any(type(value) is not int or value < lower for value in timestamps):
             raise max_api.InvalidResponse("Invalid publication search interval")
@@ -223,14 +271,15 @@ def find_publication(row):
 
 def recover(row):
     try:
-        mid = find_publication(row)
+        post = find_publication(row)
+        mid = max_api.post_id({"message": post}) if post else None
     except Exception as error:
         mid = None
         reason = error_code(error)
     else:
         reason = "post_not_found"
     if mid:
-        activate(row, mid)
+        activate(row, mid, post.get("url"))
         return
     attempt = row["attempts"] + 1
     delay = wait_before_retry(attempt) if attempt < 8 else EIGHT_HOURS
@@ -240,7 +289,7 @@ def recover(row):
                 UPDATE giveaways SET recovery_mid=NULL, error=?
                 WHERE id=? AND recovery_mid=? AND status IN ('needs_post','needs_deadline')
             """, (reason, row["id"], row["recovery_mid"])).rowcount:
-                publication_feedback(conn, row["id"],
+                publication_feedback(conn, row,
                                      f"Не удалось подтвердить старый пост для №{row['id']} ({reason}).",
                                      ("Розыгрыши", "list:0"))
     else:
@@ -250,7 +299,7 @@ def recover(row):
                 WHERE id=? AND recovery_mid IS ?
             """, (reason, bot.now() + delay, row["id"], row["recovery_mid"]))
             if attempt == 1 or row["recovery_mid"]:
-                publication_feedback(conn, row["id"], f"Пост розыгрыша №{row['id']} пока не найден.",
+                publication_feedback(conn, row, f"Пост розыгрыша №{row['id']} пока не найден.",
                                      ("Проверить снова", f"recover_publication:{row['id']}"), keep_waiting=True)
 
 
@@ -278,7 +327,11 @@ def next_draw():
         for giveaway in due:
             bot.start_closing(conn, giveaway["id"], automatic=True)
         row = conn.execute("""
-            SELECT * FROM giveaways WHERE status='closing' AND next_attempt<=?
+            SELECT * FROM giveaways g WHERE status='closing' AND next_attempt<=?
+            AND NOT EXISTS (SELECT 1 FROM inbox i WHERE lane='join' AND i.status='pending' AND i.id<=g.last_join_id
+            AND (json_extract(body,'$.payload')='giveaway_'||g.join_token
+            OR json_extract(body,'$.callback.payload') GLOB '*:check_join:'||g.join_token
+            OR json_extract(body,'$.callback.payload')='join_giveaway:'||g.id))
             ORDER BY next_attempt,id LIMIT 1
         """, (timestamp,)).fetchone()
     if not row:
@@ -286,6 +339,15 @@ def next_draw():
     try:
         bot.complete_draw(row)
     except Exception as error:
+        if isinstance(error, max_api.CommentPaginationStalled):
+            with database.get_connection(write=True) as conn:
+                conn.execute("UPDATE giveaways SET error=?,next_attempt=? WHERE id=?",
+                             (str(error), 2**62, row["id"]))
+                for admin in ADMIN_IDS:
+                    database.enqueue(conn, f"draw-stalled:{row['id']}:{admin}:{time.time_ns()}", admin,
+                                     bot.message(f"Итоги №{row['id']} приостановлены. {error}. "
+                                                 f"Повторить проверку: /retry_draw {row['id']}"))
+            return True
         attempt = row["attempts"] + 1
         code = error_code(error)
         with database.get_connection(write=True) as conn:
@@ -331,15 +393,21 @@ def recover_panel(row):
     return None
 
 
-def record_panel(row, mid, *, rendered):
+def record_panel(row, mid, *, rendered, creating_revision=None):
+    expected_creation = creating_revision or row["creating_revision"]
     with database.get_connection(write=True) as conn:
-        conn.execute("""
+        cursor = conn.execute("""
             UPDATE panels SET mid=?,creating_revision=NULL,edited_at=?,
                 dirty=CASE WHEN revision=? AND ? THEN 0 ELSE 1 END,
                 callback_id=CASE WHEN revision=? AND ? THEN NULL ELSE callback_id END,
+                move_to_bottom=CASE WHEN revision=? AND ? THEN 0 ELSE move_to_bottom END,
                 attempts=0,next_attempt=0,error=NULL
-            WHERE user_id=?
-        """, (mid, time.time(), row["revision"], rendered, row["revision"], rendered, row["user_id"]))
+            WHERE user_id=? AND mid IS ? AND creating_revision IS ?
+        """, (mid, time.time(), row["revision"], rendered, row["revision"], rendered,
+              row["revision"], rendered, row["user_id"], row["mid"], expected_creation))
+        if cursor.rowcount and row["move_to_bottom"] and row["mid"] and row["mid"] != mid:
+            old_mid = row["mid"]
+            database.enqueue(conn, f"draft-cleanup:{old_mid}", old_mid, {}, endpoint="delete_draft_panel")
 
 
 def defer_panel(row, error):
@@ -368,7 +436,7 @@ def next_panel():
             if not mid:
                 raise max_api.InvalidResponse("Panel creation outcome unknown")
             record_panel(row, mid, rendered=row["revision"] == row["creating_revision"])
-        elif not row["mid"]:
+        elif not row["mid"] or row["move_to_bottom"]:
             with database.get_connection(write=True) as conn:
                 if not conn.execute("""
                     UPDATE panels SET creating_revision=? WHERE user_id=? AND revision=?
@@ -380,9 +448,10 @@ def next_panel():
             except requests.HTTPError as error:
                 if response_status(error) in {400, 401, 403, 404, 413, 422, 429}:
                     with database.get_connection(write=True) as conn:
-                        conn.execute("UPDATE panels SET creating_revision=NULL WHERE user_id=?", (row["user_id"],))
+                        conn.execute("UPDATE panels SET creating_revision=NULL WHERE user_id=? AND creating_revision=?",
+                                     (row["user_id"], row["revision"]))
                 raise
-            record_panel(row, mid, rendered=True)
+            record_panel(row, mid, rendered=True, creating_revision=row["revision"])
         else:
             callback_id = row["callback_id"]
             if callback_id:
@@ -397,14 +466,26 @@ def next_panel():
                 max_api.request("PUT", "/messages", params={"message_id": row["mid"]}, body=body)
             record_panel(row, row["mid"], rendered=True)
     except (requests.RequestException, max_api.InvalidResponse) as error:
-        if row["mid"] and panel_missing(error):
+        if row["mid"] and not row["move_to_bottom"] and panel_missing(error):
             with database.get_connection(write=True) as conn:
                 conn.execute("""
-                    UPDATE panels SET mid=NULL,callback_id=NULL,dirty=1,attempts=0,next_attempt=0 WHERE user_id=?
-                """, (row["user_id"],))
+                    UPDATE panels SET mid=NULL,callback_id=NULL,dirty=1,attempts=0,next_attempt=0
+                    WHERE user_id=? AND mid=?
+                """, (row["user_id"], row["mid"]))
         else:
             defer_panel(row, error)
     return True
+
+
+def delete_draft_panel(mid):
+    try:
+        data = max_api.request("DELETE", "/messages", params={"message_id": mid})
+    except requests.HTTPError as error:
+        if not panel_missing(error):
+            raise
+    else:
+        if data.get("success") is not True:
+            raise max_api.InvalidResponse("MAX did not confirm draft panel deletion")
 
 
 def next_delivery(endpoint):
@@ -417,11 +498,15 @@ def next_delivery(endpoint):
             conn.execute("UPDATE outbox SET status='sending' WHERE id=?", (row["id"],))
     if not row:
         return False
-    parameter = "callback_id" if endpoint == "answers" else "user_id"
     try:
-        data = max_api.request("POST", "/" + endpoint, params={parameter: row["recipient"]}, body=json.loads(row["body"]))
-        if endpoint == "messages":
-            max_api.post_id(data)
+        if endpoint == "delete_draft_panel":
+            delete_draft_panel(row["recipient"])
+        else:
+            parameter = "callback_id" if endpoint == "answers" else "user_id"
+            data = max_api.request("POST", "/" + endpoint, params={parameter: row["recipient"]},
+                                   body=json.loads(row["body"]))
+            if endpoint == "messages":
+                max_api.post_id(data)
     except Exception as error:
         attempt = row["attempts"] + 1
         code = error_code(error)
@@ -447,7 +532,6 @@ def prune():
     cutoff = bot.now() - THIRTY_DAYS
     with database.get_connection(write=True) as conn:
         conn.execute("DELETE FROM join_feedback WHERE expires<=?", (bot.now(),))
-        conn.execute("DELETE FROM drafts WHERE expires<=?", (bot.now(),))
         conn.execute("DELETE FROM confirmations WHERE expires<=?", (bot.now(),))
         conn.execute("DELETE FROM inbox WHERE status IN ('done','failed') AND received_at<?", (cutoff,))
         conn.execute("DELETE FROM outbox WHERE status IN ('sent','failed') AND finished_at<?", (cutoff,))
@@ -498,6 +582,9 @@ def ensure_fixed_webhook(url):
         if types and "message_callback" not in types:
             log.warning("Существующий вебхук MAX не подписан на message_callback: "
                         "команды могут работать, но нажатия кнопок не поступят. Подписку не меняю.")
+        if types and "bot_started" not in types:
+            log.warning("Существующий вебхук MAX не подписан на bot_started: "
+                        "переходы по ссылке «Участвовать» не поступят.")
         log.info("Вебхук MAX уже зарегистрирован: %s", url)
         return
     if active:
@@ -518,8 +605,6 @@ def run_worker(*, with_webhook=False):
     with ExitStack() as stack:
         stack.enter_context(worker_lock(lock_path))
         database.init_db()
-        with database.get_connection(write=True) as conn:
-            conn.execute("UPDATE outbox SET status='pending',attempts=attempts+1 WHERE status='sending'")
         stop = threading.Event()
 
         def shutdown(signum, frame):
@@ -551,6 +636,13 @@ def run_worker(*, with_webhook=False):
                 ensure_fixed_webhook(WEBHOOK_URL)
         if stop.is_set():
             return
+        with database.get_connection(write=True) as conn:
+            conn.execute("UPDATE outbox SET status='pending',attempts=attempts+1 WHERE status='sending'")
+            conn.execute("""
+                UPDATE panels SET mid=NULL,revision=NULL,context=NULL,body=NULL,callback_id=NULL,
+                    dirty=0,attempts=0,next_attempt=0,edited_at=0,creating_revision=NULL,error=NULL,move_to_bottom=0
+                WHERE context IS NULL OR context NOT LIKE 'join:%'
+            """)
         jobs = (
             ("admin-events", lambda: next_event("admin"), 0.5),
             ("joins", lambda: next_event("join"), 0.5),
@@ -558,6 +650,7 @@ def run_worker(*, with_webhook=False):
             ("publications", next_publication, 1),
             ("callbacks", lambda: next_delivery("answers"), 0.25),
             ("panels", next_panel, 0.2),
+            ("draft-cleanup", lambda: next_delivery("delete_draft_panel"), 0.5),
             ("messages", lambda: next_delivery("messages"), 0.5),
             ("retention", prune, 3600),
         )

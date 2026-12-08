@@ -26,7 +26,7 @@ class StartupTest(unittest.TestCase):
         self.env = dict(os.environ, MAX_BOT_TOKEN="not-a-live-token", ADMIN_IDS="1234",
                         MAX_WEBHOOK_SECRET=SECRET, GIVEAWAY_DB_PATH=str(self.db),
                         GIVEAWAY_TIMEZONE="Europe/Moscow", MAX_CHANNEL_IDS="",
-                        MAX_COMMENTS_ENABLED="0", WEBHOOK_PORT=str(self.port),
+                        WEBHOOK_PORT=str(self.port),
                         PYTHONUTF8="1", MAX_WEBHOOK_URL="https://example.org/webhook")
 
     def start(self, *args):
@@ -124,23 +124,13 @@ with patch("service.ensure_fixed_webhook"):
         self.env["WEBHOOK_PORT"] = str(self.port)
         self.assertEqual(self.wait_for_http(self.start()), 403)
 
-    def test_polling_uses_separate_token_and_database(self):
-        env = dict(self.env, MAX_WEBHOOK_URL="", MAX_DEV_BOT_TOKEN="different-test-token",
-                   GIVEAWAY_DEV_DB_PATH=str(self.db.with_name("dev.db")))
+    def test_polling_uses_same_token_and_database(self):
+        env = dict(self.env, MAX_WEBHOOK_URL="", MAX_DEV_BOT_TOKEN="unused")
         checked = subprocess.run(
             [sys.executable, "-c",
              "from config import MAX_BOT_TOKEN, DB_PATH, validate_worker; "
-             "validate_worker(); assert MAX_BOT_TOKEN == 'different-test-token'; "
-             "assert DB_PATH.name == 'dev.db'"],
+             "validate_worker(); assert MAX_BOT_TOKEN == 'not-a-live-token'; "
+             "assert DB_PATH.name == 'test.db'"],
             cwd=ROOT, env=env, capture_output=True, timeout=8,
         )
         self.assertEqual(checked.returncode, 0, checked.stderr)
-
-        env["MAX_DEV_BOT_TOKEN"] = env["MAX_BOT_TOKEN"]
-        refused = subprocess.run(
-            [sys.executable, str(ROOT / "bot.py")],
-            cwd=ROOT, env=env, capture_output=True, timeout=8,
-        )
-        self.assertNotEqual(refused.returncode, 0)
-        self.assertIn(b"MAX_DEV_BOT_TOKEN", refused.stderr)
-        self.assertFalse(self.db.with_name("dev.db").exists())

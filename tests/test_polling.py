@@ -61,25 +61,41 @@ class PollingTest(unittest.TestCase):
         self.assertIsNone(Poller().marker)
 
     def test_bare_start_processes_polled_event_without_a_webhook(self):
+        with database.get_connection(write=True) as conn:
+            conn.execute("""
+                INSERT INTO panels (user_id,chat_id,mid,revision,context,creating_revision,dirty)
+                VALUES ('123','42','mid.old','old','draft','old',1)
+            """)
+            conn.execute("""
+                INSERT INTO panels (user_id,chat_id,mid,revision,context)
+                VALUES ('234','43','mid.result','current','join:token')
+            """)
         script = """
 import runpy, time
 from unittest.mock import patch
-from threading import Event
 import database
 import polling
+
+def request(method, path, *, params=None, body=None):
+    if (method, path) == ('GET', '/updates'):
+        return {'updates': [{'update_type': 'bot_started', 'chat_id': 42,
+                             'user': {'user_id': 123}}], 'marker': 1}
+    if (method, path) == ('POST', '/messages') and params == {'user_id': '123'}:
+        return {'message': {'body': {'mid': 'mid.new'}}}
+    raise AssertionError((method, path))
 
 def run(self, stop):
     self.poll_once()
     for _ in range(35):
         with database.get_connection() as conn:
-            rows = conn.execute('SELECT status FROM inbox').fetchall()
-        if rows and rows[0][0] == 'done':
+            row = conn.execute("SELECT mid, context FROM panels WHERE user_id='123'").fetchone()
+        if tuple(row) == ('mid.new', 'menu'):
             return
         time.sleep(0.1)
-    raise AssertionError('The normal worker did not handle the polled event')
+    raise AssertionError('The worker did not send a fresh menu')
 
 with patch('polling.subscriptions', return_value={}), \\
-     patch('polling.max_api.request', return_value={'updates': [{'update_type':'bot_started'}], 'marker': 1}), \\
+     patch('polling.max_api.request', side_effect=request), \\
      patch.object(polling.Poller, 'run', run), \\
      patch('runtime.webhook_server', side_effect=AssertionError('unexpected webhook')):
     runpy.run_path('bot.py', run_name='__main__')
@@ -88,7 +104,10 @@ with patch('polling.subscriptions', return_value={}), \\
             [sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[1],
             env=dict(os.environ, MAX_BOT_TOKEN="fake", MAX_DEV_BOT_TOKEN="", ADMIN_IDS="123",
                      MAX_WEBHOOK_URL="", MAX_WEBHOOK_SECRET="", MAX_DEV_TRANSPORT="", DEV_TUNNEL="1",
-                     GIVEAWAY_DEV_DB_PATH=str(self.db)),
+                     GIVEAWAY_DB_PATH=str(self.db)),
             capture_output=True, timeout=15,
         )
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+        with database.get_connection() as conn:
+            result = conn.execute("SELECT mid FROM panels WHERE user_id='234'").fetchone()
+        self.assertEqual(result["mid"], "mid.result")

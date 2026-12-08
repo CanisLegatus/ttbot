@@ -1,3 +1,4 @@
+import re
 import threading
 import time
 
@@ -67,6 +68,13 @@ def subscriptions():
     return urls
 
 
+def bot_username():
+    username = request("GET", "/me").get("username")
+    if not isinstance(username, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", username):
+        raise ValueError("MAX не вернул никнейм бота для ссылки «Участвовать».")
+    return username
+
+
 def post_id(data):
     message = data.get("message")
     body = message.get("body") if isinstance(message, dict) else None
@@ -81,30 +89,38 @@ def subscribed(user_id, chat_id):
     return any(str(member.get("user_id")) == user_id for member in members)
 
 
-def commenting_users(mid, cutoff, *, stop_after=None):
-    """Scan backward with the documented timestamp filter, overlapping the page boundary."""
+class CommentPaginationStalled(InvalidResponse):
+    pass
+
+
+def comment_page(mid, cutoff, upper):
+    data = request("GET", f"/messages/{mid}/comments", params={"before": upper, "count": 100})
+    comments = list_field(data, "messages")
+    users = set()
+    timestamps = []
+    for comment in comments:
+        timestamp = comment.get("timestamp")
+        if type(timestamp) is not int or not 0 <= timestamp <= upper:
+            raise InvalidResponse("Comment timestamp violates the requested interval")
+        timestamps.append(timestamp)
+        author = (comment.get("sender") or {}).get("user_id")
+        if author is not None and timestamp < cutoff:
+            users.add(str(author))
+    if len(comments) < 100:
+        if data.get("marker") is not None:
+            raise InvalidResponse("Unexpected comment continuation")
+        return users, None
+    return users, min(timestamps) + 1
+
+
+def commenting_users(mid, cutoff, *, stop_after=None, targets=None):
     users = set()
     upper = cutoff
-    for _ in range(30):
-        data = request("GET", f"/messages/{mid}/comments", params={"before": upper, "count": 100})
-        comments = list_field(data, "messages")
-        timestamps = []
-        for comment in comments:
-            timestamp = comment.get("timestamp")
-            if type(timestamp) is not int or not 0 <= timestamp <= upper:
-                raise InvalidResponse("Comment timestamp violates the requested interval")
-            timestamps.append(timestamp)
-            author = (comment.get("sender") or {}).get("user_id")
-            if author is not None and timestamp < cutoff:
-                users.add(str(author))
-        if stop_after is not None and stop_after in users:
+    while True:
+        page, following = comment_page(mid, cutoff, upper)
+        users.update(page)
+        if following is None or stop_after in users or (targets and targets <= users):
             return users
-        if len(comments) < 100:
-            if data.get("marker") is not None:
-                raise InvalidResponse("MAX returned an unexpected comment continuation")
-            return users
-        next_upper = min(timestamps) + 1
-        if next_upper >= upper:
-            raise InvalidResponse("Cannot safely advance comment pagination")
-        upper = next_upper
-    raise InvalidResponse("Comment scan exceeded its page budget")
+        if following >= upper:
+            raise CommentPaginationStalled("MAX повторил границу страницы комментариев")
+        upper = following

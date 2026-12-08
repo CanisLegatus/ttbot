@@ -1,4 +1,5 @@
 import json
+import secrets
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -29,12 +30,32 @@ def init_db():
 
     with get_connection(write=True) as conn:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, 1, 2):
+        if version not in (0, 1, 2, 3, 4, 5, 6):
             raise RuntimeError(f"Неизвестная версия схемы SQLite: {version}")
         if version == 0:
             migrate_v1(conn)
         if version < 2:
             migrate_v2(conn)
+        if version < 3:
+            migrate_v3(conn)
+        if version < 4:
+            conn.execute("ALTER TABLE panels ADD COLUMN move_to_bottom INTEGER NOT NULL DEFAULT 0")
+            conn.execute("PRAGMA user_version = 4")
+        if version < 5:
+            conn.execute("ALTER TABLE giveaways ADD COLUMN comment_cursor INTEGER")
+            conn.execute("""
+                ALTER TABLE inbox ADD COLUMN actor TEXT GENERATED ALWAYS AS
+                    (coalesce(json_extract(body,'$.callback.user.user_id'),
+                              json_extract(body,'$.message.sender.user_id'),
+                              json_extract(body,'$.user.user_id'))) VIRTUAL
+            """)
+            conn.execute("CREATE INDEX inbox_actor_pending ON inbox(lane,actor,id) WHERE status='pending'")
+            conn.execute("PRAGMA user_version = 5")
+        if version < 6:
+            conn.execute("ALTER TABLE inbox ADD COLUMN comment_found INTEGER")
+            conn.execute("ALTER TABLE giveaways ADD COLUMN post_url TEXT")
+            conn.execute("ALTER TABLE giveaways ADD COLUMN last_join_id INTEGER")
+            conn.execute("PRAGMA user_version = 6")
 
 
 def migrate_v1(conn):
@@ -159,6 +180,15 @@ def migrate_v2(conn):
         )
     """, (int(time.time()),))
     conn.execute("PRAGMA user_version = 2")
+
+
+def migrate_v3(conn):
+    conn.execute("ALTER TABLE giveaways ADD COLUMN join_token TEXT")
+    conn.execute("CREATE UNIQUE INDEX giveaways_join_token ON giveaways(join_token)")
+    rows = conn.execute("SELECT id FROM giveaways").fetchall()
+    conn.executemany("UPDATE giveaways SET join_token=? WHERE id=?",
+                     ((secrets.token_urlsafe(18), row["id"]) for row in rows))
+    conn.execute("PRAGMA user_version = 3")
 
 
 def enqueue(conn, key, recipient, body, *, endpoint="messages"):

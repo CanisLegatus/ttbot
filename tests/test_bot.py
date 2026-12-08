@@ -1,5 +1,6 @@
 import io
 import json
+import secrets
 import sqlite3
 import tempfile
 import unittest
@@ -50,10 +51,10 @@ class BotTest(unittest.TestCase):
             end_at = bot.now() + 3600
         with database.get_connection(write=True) as conn:
             return conn.execute("""
-                INSERT INTO giveaways (title,text,chat_id,end_at,active,status,post_id,owner_id)
-                VALUES ('Example','Announcement',?,?,?,?,?,?)
+                INSERT INTO giveaways (title,text,chat_id,end_at,active,status,post_id,owner_id,join_token)
+                VALUES ('Example','Announcement',?,?,?,?,?,?,?)
             """, (CHANNEL, end_at, status == "open", status,
-                  "mid.post" if status == "open" else None, str(ADMIN))).lastrowid
+                  "mid.post" if status == "open" else None, str(ADMIN), secrets.token_urlsafe(18))).lastrowid
 
     def request(self, update, secret="example-secret"):
         raw = json.dumps(update).encode()
@@ -94,6 +95,13 @@ class BotTest(unittest.TestCase):
         self.assertEqual(self.rows("SELECT revision FROM panels"), [(revision,)])
         self.process(update)
         self.assertNotEqual(self.rows("SELECT revision FROM panels"), [(revision,)])
+        self.allow_panel_delivery()
+        with patch.object(max_api, "request", return_value={"success": True}) as request:
+            self.assertTrue(service.next_panel())
+        self.assertEqual(request.call_args.args, ("PUT", "/messages"))
+        self.assertEqual(request.call_args.kwargs["params"], {"message_id": "mid.menu"})
+        self.assertEqual(request.call_args.kwargs["body"]["text"],
+                         "Мои билеты\n\nУ тебя пока нет билетов.\n\nСейчас нет активных розыгрышей.")
 
     def test_webhook_authentication_deduplication_and_retry(self):
         self.start_panel()
@@ -131,19 +139,92 @@ class BotTest(unittest.TestCase):
 
     def test_ambiguous_publish_recovers_without_second_post(self):
         ident = self.giveaway("pending_publication")
-        with patch.object(service, "preflight"), patch.object(max_api, "request", side_effect=requests.Timeout):
+        with patch.object(service, "preflight"), patch.object(max_api, "bot_username", return_value="test_bot"), \
+             patch.object(max_api, "request", side_effect=requests.Timeout):
             service.next_publication()
         self.assertEqual(self.rows("SELECT status,post_id FROM giveaways"), [("publication_uncertain", None)])
         with database.get_connection(write=True) as conn:
             conn.execute("UPDATE giveaways SET next_attempt=0")
-        source = {"recipient": {"chat_type": "channel", "chat_id": int(CHANNEL)},
+        token = self.rows("SELECT join_token FROM giveaways WHERE id=?", (ident,))[0][0]
+        source = {"recipient": {"chat_type": "chat", "chat_id": int(CHANNEL)},
                   "body": {"mid": "mid.confirmed", "attachments": bot.publication_payload({
-                      "id": ident, "text": "Announcement",
-                  })["attachments"]}}
+                      "join_token": token, "text": "Announcement", "title":"Example","end_at":bot.now()+90,"winners_count":1,"require_comment":False,
+                  }, "test_bot")["attachments"]}}
         with patch.object(max_api, "request", return_value={"messages": [source]}) as http:
             service.next_publication()
         self.assertEqual(http.call_args.args[:2], ("GET", "/messages"))
         self.assertEqual(self.rows("SELECT status,post_id FROM giveaways"), [("open", "mid.confirmed")])
+
+    def test_group_publication_and_personal_participation_from_its_link(self):
+        self.start_panel()
+        self.start_panel(USER)
+        data = dict(title="Example", text="Announcement", chat_id=CHANNEL,
+                    end_at=bot.now() + 3600, winners_count=1)
+        with database.get_connection(write=True) as conn:
+            bot.set_draft(conn, str(ADMIN), "ready", "preview", data)
+        self.process(self.tap("publish", "publish:ready"))
+        with patch.object(max_api, "request", side_effect=[
+            {"type": "chat"}, {"is_admin": True}, {"username": "test_bot"},
+            {"message": {"body": {"mid": "mid.post"}}},
+        ]) as request:
+            self.assertTrue(service.next_publication())
+        method, path = request.call_args.args
+        self.assertEqual((method, path), ("POST", "/messages"))
+        self.assertEqual(request.call_args.kwargs["params"], {"chat_id": CHANNEL})
+        [join_button] = request.call_args.kwargs["body"]["attachments"][0]["payload"]["buttons"][0]
+        self.assertEqual(join_button["type"], "link")
+        token = self.rows("SELECT join_token FROM giveaways")[0][0]
+        self.assertEqual(join_button["url"], f"https://max.ru/test_bot?start=giveaway_{token}")
+        self.allow_panel_delivery()
+        with patch.object(max_api, "request", return_value={"success": True}) as request:
+            self.assertTrue(service.next_panel())
+        self.assertIn("опубликован", request.call_args.kwargs["body"]["text"])
+
+        start = {"update_type": "bot_started", "timestamp": 1, "chat_id": 1,
+                 "user": {"user_id": USER}, "payload": join_button["url"].split("start=")[1]}
+        with patch.object(max_api, "subscribed", return_value=False):
+            self.process(start, "join")
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM participants"), [(0,)])
+        body = json.loads(self.rows("SELECT body FROM panels WHERE user_id=?", (str(USER),))[0][0])
+        self.assertIn("Ты пока не в игре", body["text"])
+        [retry] = body["attachments"][0]["payload"]["buttons"][0]
+        self.assertEqual(retry["text"], "Проверить снова")
+        self.assertEqual(self.rows("SELECT mid FROM panels WHERE user_id=?", (str(USER),)), [(None,)])
+        with patch.object(max_api, "request", return_value={"message": {"body": {"mid": "mid.personal"}}}) as request:
+            self.assertTrue(service.next_panel())
+        self.assertEqual(request.call_args.args, ("POST", "/messages"))
+        self.assertEqual(request.call_args.kwargs["params"], {"user_id": str(USER)})
+
+        tap = callback("retry", retry["payload"], USER, mid="mid.personal")
+        with patch.object(max_api, "subscribed", return_value=True):
+            wrong = callback("wrong-chat", retry["payload"], USER, "chat", int(CHANNEL), "mid.personal")
+            self.process(wrong, "join")
+            self.assertEqual(self.rows("SELECT COUNT(*) FROM participants"), [(0,)])
+            self.process(tap, "join")
+        self.allow_panel_delivery()
+        with patch.object(max_api, "request", return_value={"success": True}) as request:
+            self.assertTrue(service.next_panel())
+        self.assertEqual(request.call_args.args, ("PUT", "/messages"))
+        self.assertEqual(request.call_args.kwargs["params"], {"message_id": "mid.personal"})
+        self.assertIn("Ты в игре", request.call_args.kwargs["body"]["text"])
+
+        with patch.object(max_api, "subscribed") as subscribed:
+            self.process(dict(start, timestamp=2), "join")
+            subscribed.assert_not_called()
+        self.assertEqual(self.rows("SELECT ticket_number FROM participants"), [(1,)])
+        self.assertEqual(self.rows("SELECT mid FROM panels WHERE user_id=?", (str(USER),)), [("mid.personal",)])
+
+    def test_link_after_deadline_shows_closed_without_membership_request(self):
+        ident = self.giveaway(end_at=bot.now() - 1)
+        token = self.rows("SELECT join_token FROM giveaways WHERE id=?", (ident,))[0][0]
+        start = {"update_type": "bot_started", "chat_id": 1, "user": {"user_id": USER},
+                 "payload": f"giveaway_{token}"}
+        with patch.object(max_api, "subscribed") as subscribed:
+            self.process(start, "join")
+            subscribed.assert_not_called()
+        body = json.loads(self.rows("SELECT body FROM panels")[0][0])
+        self.assertIn("Приём заявок закрыт", body["text"])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM participants"), [(0,)])
 
     def test_join_requires_right_post_and_deadline_at_commit(self):
         ident = self.giveaway(end_at=100)
@@ -163,7 +244,7 @@ class BotTest(unittest.TestCase):
                 service.next_event("join")
         self.assertEqual(self.rows("SELECT COUNT(*) FROM participants"), [(0,)])
 
-    def test_closing_between_subscription_and_insert_blocks_ticket(self):
+    def test_closing_waits_for_received_application(self):
         ident = self.giveaway()
         update = callback("join", f"join_giveaway:{ident}", USER, "channel", int(CHANNEL), "mid.post")
 
@@ -176,7 +257,51 @@ class BotTest(unittest.TestCase):
         with patch.object(max_api, "subscribed", side_effect=subscribed):
             self.assertTrue(service.next_event("join"))
         self.assertEqual(self.rows("SELECT status FROM giveaways"), [("closing",)])
-        self.assertEqual(self.rows("SELECT COUNT(*) FROM participants"), [(0,)])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM participants"), [(1,)])
+        self.assertTrue(service.next_draw())
+        self.assertEqual(self.rows("SELECT eligible_count FROM giveaways"), [(1,)])
+
+    def test_pending_applications_share_scan_and_finish_after_deadline(self):
+        ident = self.giveaway()
+        token = self.rows("SELECT join_token FROM giveaways")[0][0]
+        for user in (USER, USER+1):
+            webhook.accept_update({"update_type":"bot_started","user":{"user_id":user},
+                                   "chat_id":user,"payload":f"giveaway_{token}"})
+        self.assertTrue(all("Проверяю участие" in body for (body,) in self.rows("SELECT body FROM panels")))
+        with database.get_connection(write=True) as conn:
+            conn.execute("UPDATE giveaways SET require_comment=1,end_at=?", (bot.now(),))
+            conn.execute("UPDATE inbox SET received_at=?", (bot.now()-1,))
+        self.assertFalse(service.next_draw())
+        with patch.object(max_api,"subscribed",return_value=True), patch.object(
+            max_api,"commenting_users",return_value={str(USER)}
+        ) as scan:
+            self.assertTrue(service.next_event("join"))
+            self.assertTrue(service.next_event("join"))
+            scan.assert_called_once()
+        self.assertEqual(self.rows("SELECT user_id FROM participants WHERE giveaway_id=?", (ident,)), [(str(USER),)])
+
+    def test_finished_ticket_shows_disqualification_and_archive(self):
+        ident = self.giveaway()
+        with database.get_connection(write=True) as conn:
+            row = conn.execute("SELECT * FROM giveaways WHERE id=?", (ident,)).fetchone()
+            bot.issue_ticket(conn, row, {"user_id": USER})
+            conn.execute("UPDATE giveaways SET status='finished', require_comment=1")
+            conn.execute("UPDATE participants SET draw_eligible=0")
+            row = conn.execute("SELECT * FROM giveaways WHERE id=?", (ident,)).fetchone()
+            self.assertIn("не допущен", bot.participation_status(conn, row, str(USER)))
+            bot.show_tickets(conn, str(USER), archive=True)
+            body = json.loads(conn.execute("SELECT body FROM panels WHERE user_id=?", (str(USER),)).fetchone()[0])
+            self.assertIn("Билет №1 не допущен", body["text"])
+
+    def test_publication_failure_survives_menu_navigation(self):
+        ident = self.giveaway()
+        with database.get_connection(write=True) as conn:
+            row = conn.execute("SELECT * FROM giveaways WHERE id=?", (ident,)).fetchone()
+            bot.respond(conn, None, str(ADMIN), "Публикую", context=f"publication:{ident}")
+        service.publication_state(row,"publication_failed",error="MAX HTTP 403",notify=True)
+        self.start_panel()
+        notices = self.rows("SELECT body FROM outbox WHERE endpoint='messages'")
+        self.assertTrue(any("403" in body for (body,) in notices))
 
     def test_draw_and_message_retry_do_not_draw_again(self):
         ident = self.giveaway()
@@ -212,7 +337,7 @@ class BotTest(unittest.TestCase):
         with patch.object(max_api, "request", side_effect=[{"messages": newer}, {"messages": older}]):
             self.assertIn("20", max_api.commenting_users("mid.post", 200))
 
-    def test_menu_and_draft_edit_one_message_and_reject_repeated_tap(self):
+    def test_draft_moves_below_the_answer_and_deletes_the_previous_bot_message(self):
         revision = self.start_panel()
         self.process(self.tap("create", "create_giveaway"))
         self.process(self.tap("repeat", "create_giveaway", revision))
@@ -226,12 +351,40 @@ class BotTest(unittest.TestCase):
             "sender": {"user_id": ADMIN}, "body": {"mid": "mid.input", "text": "Test title"},
         }})
         self.allow_panel_delivery()
-        with patch.object(max_api, "request", return_value={"success": True}) as request:
+        missing = requests.Response()
+        missing.status_code = 404
+        with patch.object(max_api, "request", side_effect=requests.HTTPError(response=missing)):
             self.assertTrue(service.next_panel())
-        self.assertEqual(request.call_args.args, ("PUT", "/messages"))
-        self.assertEqual(request.call_args.kwargs["params"], {"message_id": "mid.menu"})
         self.assertEqual(self.rows("SELECT mid FROM panels"), [("mid.menu",)])
+        self.assertFalse(service.next_delivery("delete_draft_panel"))
+
+        self.allow_panel_delivery()
+        with patch.object(max_api, "request", return_value={"message": {"body": {"mid": "mid.next"}}}) as request:
+            self.assertTrue(service.next_panel())
+        self.assertEqual(request.call_args.args, ("POST", "/messages"))
+        self.assertEqual(request.call_args.kwargs["params"], {"user_id": str(ADMIN)})
+        self.assertIn("Название: Test title", request.call_args.kwargs["body"]["text"])
+        self.assertIn("Отправь текст публикации.", request.call_args.kwargs["body"]["text"])
+        self.assertEqual(self.rows("SELECT mid FROM panels"), [("mid.next",)])
+        self.assertEqual(self.rows("SELECT recipient FROM outbox WHERE endpoint='delete_draft_panel'"), [("mid.menu",)])
+        with patch.object(max_api, "request", return_value={"success": True}) as request:
+            self.assertTrue(service.next_delivery("delete_draft_panel"))
+        request.assert_called_once_with("DELETE", "/messages", params={"message_id": "mid.menu"})
         self.assertEqual(self.rows("SELECT COUNT(*) FROM outbox WHERE endpoint='messages'"), [(0,)])
+
+        self.process({"update_type": "message_created", "message": {
+            "recipient": {"chat_type": "dialog", "chat_id": 1},
+            "sender": {"user_id": ADMIN}, "body": {"mid": "mid.input2", "text": "Test post"},
+        }})
+        self.allow_panel_delivery()
+        with patch.object(max_api, "request", return_value={"message": {"body": {"mid": "mid.third"}}}) as request:
+            self.assertTrue(service.next_panel())
+        text = request.call_args.kwargs["body"]["text"]
+        self.assertIn("Название: Test title", text)
+        self.assertIn("Текст публикации:\nTest post", text)
+        self.assertIn("Отправь ID группы или канала", text)
+        self.assertEqual(self.rows("SELECT recipient FROM outbox WHERE status='pending' AND endpoint='delete_draft_panel'"),
+                         [("mid.next",)])
 
     def test_original_menu_and_separate_participant_and_finish_screens(self):
         self.start_panel()
@@ -245,13 +398,13 @@ class BotTest(unittest.TestCase):
         text, buttons = screen()
         self.assertEqual(text, "🎁 УПРАВЛЕНИЕ РОЗЫГРЫШАМИ TECH TEAM\n\nВыберите действие:")
         self.assertEqual([item["text"] for item in buttons], [
-            "🎁 Создать розыгрыш", "📋 Активные розыгрыши", "👥 Участники", "🏁 Завершить розыгрыш",
+            "🎁 Создать розыгрыш", "📋 Розыгрыши", "👥 Участники", "🏁 Завершить розыгрыш", "🏆 Итоги",
         ])
         self.process(callback("list", buttons[1]["payload"]))
         text, buttons = screen()
-        self.assertTrue(text.startswith("📋 АКТИВНЫЕ РОЗЫГРЫШИ TECH TEAM"))
-        self.assertEqual([item["text"] for item in buttons], ["Назад"])
-        self.process(callback("back", buttons[0]["payload"]))
+        self.assertTrue(text.startswith("📋 РОЗЫГРЫШИ TECH TEAM"))
+        self.assertEqual([item["text"] for item in buttons], [f"Открыть №{ident}", "Назад"])
+        self.process(callback("back", buttons[-1]["payload"]))
         self.process(callback("participants", screen()[1][2]["payload"]))
         text, buttons = screen()
         self.assertTrue(text.startswith("👥 Выбери розыгрыш"))
@@ -265,6 +418,42 @@ class BotTest(unittest.TestCase):
         self.assertEqual([item["text"] for item in screen()[1]], ["✅ Да, завершить и выбрать", "❌ Отмена"])
         self.assertEqual(self.rows("SELECT mid FROM panels"), [("mid.menu",)])
         self.assertEqual(self.rows("SELECT COUNT(*) FROM outbox WHERE endpoint='messages'"), [(0,)])
+        with database.get_connection(write=True) as conn:
+            bot.start_closing(conn, ident, automatic=False)
+        self.assertTrue(service.next_draw())
+        self.process(self.tap("results-list", "choose_results:0"))
+        _, buttons = screen()
+        self.assertEqual(buttons[0]["text"], f"🏆 №{ident} — Example")
+        self.process(callback("results", buttons[0]["payload"]))
+        self.assertIn("ИТОГИ", screen()[0])
+
+    def test_draft_always_asks_about_comments_and_keeps_group_draft_open(self):
+        self.start_panel()
+        self.process(self.tap("create", "create_giveaway"))
+        [(nonce,)] = self.rows("SELECT nonce FROM drafts")
+        data = dict(title="Example", text="Announcement", chat_id=CHANNEL, end_at=bot.now() + 3600)
+        with database.get_connection(write=True) as conn:
+            bot.set_draft(conn, str(ADMIN), nonce, "winners", data)
+        self.process({"update_type": "message_created", "message": {
+            "recipient": {"chat_type": "dialog", "chat_id": 1},
+            "sender": {"user_id": ADMIN}, "body": {"mid": "mid.input", "text": "2"},
+        }})
+        self.assertEqual(self.rows("SELECT step FROM drafts"), [("comment",)])
+        with patch.object(max_api, "request", return_value={"type": "chat"}) as request:
+            self.process(self.tap("yes-in-group", f"comment_yes:{nonce}"))
+        request.assert_called_once_with("GET", f"/chats/{CHANNEL}")
+        self.assertEqual(self.rows("SELECT step FROM drafts"), [("comment",)])
+        text = json.loads(self.rows("SELECT body FROM panels")[0][0])["text"]
+        self.assertIn("Для группы выбери «Нет»", text)
+        with patch.object(max_api, "request") as request:
+            self.process(self.tap("no-in-group", f"comment_no:{nonce}"))
+            request.assert_not_called()
+        self.assertEqual(self.rows("SELECT step,json_extract(data,'$.require_comment') FROM drafts"), [("preview", 0)])
+
+        self.process(self.tap("back-to-comment", f"draft_back:{nonce}"))
+        with patch.object(max_api, "request", return_value={"type": "channel"}):
+            self.process(self.tap("yes-in-channel", f"comment_yes:{nonce}"))
+        self.assertEqual(self.rows("SELECT step,json_extract(data,'$.require_comment') FROM drafts"), [("preview", 1)])
 
     def test_removed_panel_is_recreated_once(self):
         self.start_panel()
@@ -298,7 +487,7 @@ class BotTest(unittest.TestCase):
         self.assertEqual(request.call_args.args, ("GET", "/messages"))
         self.assertEqual(self.rows("SELECT mid FROM panels"), [("mid.recovered",)])
 
-    def test_long_join_shows_private_progress_and_updates_private_panel(self):
+    def test_long_join_shows_progress_and_sends_new_private_message(self):
         self.start_panel(USER)
         ident = self.giveaway()
         join = callback("join", f"join_giveaway:{ident}", USER, "channel", int(CHANNEL), "mid.post")
@@ -314,19 +503,96 @@ class BotTest(unittest.TestCase):
 
         with patch.object(max_api, "subscribed", side_effect=subscribed):
             self.process(join, "join")
-        private = json.loads(self.rows("SELECT body FROM panels WHERE user_id=?", (str(USER),))[0][0])
-        self.assertIn("Твой номер участника: №1", private["text"])
-        self.assertEqual(self.rows("SELECT COUNT(*) FROM outbox WHERE endpoint='messages'"), [(0,)])
+        with patch.object(max_api, "request", return_value={"message": {"body": {"mid": "mid.result"}}}) as request:
+            self.assertTrue(service.next_delivery("messages"))
+        self.assertEqual(request.call_args.args, ("POST", "/messages"))
+        self.assertEqual(request.call_args.kwargs["params"], {"user_id": str(USER)})
+        self.assertIn("Твой номер участника: №1", request.call_args.kwargs["body"]["text"])
         self.assertEqual(self.rows("SELECT post_id FROM giveaways"), [("mid.post",)])
 
-    def test_fast_join_replaces_progress_with_one_final_toast(self):
+    def test_fast_join_queues_final_toast_and_private_message_without_panel(self):
         ident = self.giveaway()
         with patch.object(max_api, "subscribed", return_value=True):
             self.process(callback("join", f"join_giveaway:{ident}", USER, "channel", int(CHANNEL), "mid.post"), "join")
-        result = self.rows("SELECT endpoint,body,next_attempt FROM outbox")
-        self.assertEqual(len(result), 1)
-        self.assertEqual((result[0][0], result[0][2]), ("answers", 0))
-        self.assertIn("Твой номер участника: №1", json.loads(result[0][1])["notification"])
+        toast, private = self.rows("SELECT endpoint,recipient,body,next_attempt FROM outbox ORDER BY id")
+        self.assertEqual((toast[0], toast[1], toast[3]), ("answers", "join", 0))
+        self.assertEqual((private[0], private[1], private[3]), ("messages", str(USER), 0))
+        self.assertIn("Твой номер участника: №1", json.loads(private[2])["text"])
+        self.assertEqual(json.loads(toast[2])["notification"], json.loads(private[2])["text"])
+        self.assertEqual(self.rows("SELECT * FROM panels"), [])
+
+    def test_unavailable_giveaway_sends_private_reply_once_per_event(self):
+        update = callback("missing", "join_giveaway:42", USER, "chat", int(CHANNEL), "mid.post")
+        self.process(update, "join")
+        webhook.accept_update(update)
+        self.assertFalse(service.next_event("join"))
+        [(recipient, body)] = self.rows("SELECT recipient,body FROM outbox WHERE endpoint='messages'")
+        self.assertEqual(recipient, str(USER))
+        self.assertEqual(json.loads(body)["text"], "Кнопка не относится к активной публикации.")
+
+    def test_draw_resumes_comment_pages_after_error_and_finishes_after_3000(self):
+        ident = self.giveaway()
+        with database.get_connection(write=True) as conn:
+            conn.execute("UPDATE giveaways SET status='closing',close_at=10000,require_comment=1")
+            conn.execute("INSERT INTO participants(giveaway_id,user_id,ticket_number) VALUES (?,?,1)",
+                         (ident, str(USER)))
+        calls = []
+        def request(method, path, *, params):
+            upper = params["before"]
+            calls.append(upper)
+            if len(calls) == 2:
+                raise requests.Timeout
+            if upper < 6900:
+                return {"messages": []}
+            return {"messages": [{"timestamp": upper - n, "sender": {"user_id": USER}} for n in range(100)]}
+        with patch.object(max_api, "request", side_effect=request):
+            self.assertTrue(service.next_draw())
+            self.assertTrue(service.next_draw())
+            with database.get_connection(write=True) as conn:
+                conn.execute("UPDATE giveaways SET next_attempt=0")
+            for _ in range(36):
+                service.next_draw()
+        self.assertEqual(calls[:3], [10000, 9902, 9902])
+        self.assertGreater(len(calls), 31)
+        self.assertEqual(self.rows("SELECT status,eligible_count FROM giveaways"), [("finished", 1)])
+
+    def test_draft_input_order_survives_transient_failure(self):
+        self.start_panel()
+        self.process(self.tap("create", "create_giveaway"))
+        for mid, text in (("one", "Title"), ("two", "Post")):
+            webhook.accept_update({"update_type": "message_created", "message": {
+                "recipient": {"chat_type": "dialog", "chat_id": 1},
+                "sender": {"user_id": ADMIN}, "body": {"mid": mid, "text": text}}})
+        with patch.object(bot, "prepare_update", side_effect=sqlite3.OperationalError("busy")):
+            service.next_event("admin")
+        self.assertFalse(service.next_event("admin"))
+        with database.get_connection(write=True) as conn:
+            conn.execute("UPDATE inbox SET next_attempt=0")
+            conn.execute("UPDATE drafts SET expires=1")
+        service.prune()
+        service.next_event("admin")
+        service.next_event("admin")
+        self.assertEqual(self.rows("SELECT json_extract(data,'$.title'),json_extract(data,'$.text') FROM drafts"),
+                         [("Title", "Post")])
+
+    def test_start_recovers_unknown_panel_and_publication_failure_reaches_owner(self):
+        self.start_panel()
+        with database.get_connection(write=True) as conn:
+            conn.execute("UPDATE panels SET mid=NULL,creating_revision=revision,attempts=8,dirty=0")
+        self.process({"update_type": "message_created", "message": {
+            "recipient": {"chat_type": "dialog", "chat_id": 1}, "sender": {"user_id": ADMIN},
+            "body": {"mid": "mid.start", "text": "/start"}}})
+        with patch.object(max_api, "request", return_value={"message": {"body": {"mid": "mid.new"}}}) as api:
+            self.assertTrue(service.next_panel())
+        self.assertEqual(api.call_args.args, ("POST", "/messages"))
+        ident = self.giveaway()
+        with database.get_connection() as conn:
+            row = conn.execute("SELECT * FROM giveaways WHERE id=?", (ident,)).fetchone()
+        service.publication_state(row, "publication_failed", error="MAX HTTP 403", notify=True)
+        [(recipient, body)] = self.rows("SELECT recipient,body FROM outbox WHERE endpoint='messages'")
+        self.assertEqual(recipient, str(ADMIN))
+        self.assertIn("403", json.loads(body)["text"])
+        self.assertEqual(json.loads(body)["attachments"][0]["payload"]["buttons"][0][0]["text"], "Повторить")
 
     def test_legacy_migration_keeps_existing_tickets(self):
         legacy = Path(database.DB_NAME).with_name("legacy.db")
