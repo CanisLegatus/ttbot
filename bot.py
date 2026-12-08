@@ -795,7 +795,7 @@ def handle_update(conn, event_id, update, prepared):
                 current = panel.get(conn, user_id)
                 if current and current["context"] == "draft":
                     advance_draft(conn, event_id, user_id, text)
-        elif text == "/start" and type(user.get("user_id")) is int:
+        elif text in {"/start", "/tickets"} and type(user.get("user_id")) is int:
             panel.remember_chat(conn, user_id, recipient.get("chat_id"))
             participant_home(conn, user_id)
         return
@@ -812,10 +812,17 @@ def handle_update(conn, event_id, update, prepared):
         if prepared is not None:
             apply_join(conn, event_id, update, prepared)
         return
-    if recipient.get("chat_type") != "dialog" or str(recipient.get("user_id")) != user_id:
+    if recipient.get("chat_type") != "dialog" or type(user.get("user_id")) is not int:
+        log.info("button_ignored event=%s reason=not_private_panel", event_id)
         return
+    if str(recipient.get("user_id")) != user_id:
+        remembered = panel.get(conn, user_id)
+        if not remembered or not remembered["chat_id"] or str(recipient.get("chat_id")) != remembered["chat_id"]:
+            log.info("button_ignored event=%s reason=private_chat_mismatch", event_id)
+            return
     match = panel.active(conn, user_id, (source.get("body") or {}).get("mid"), payload)
     if not match:
+        log.info("button_ignored event=%s reason=stale_panel", event_id)
         answer(conn, event_id, callback_id, "Эта кнопка устарела. Открой /start.")
         return
     current, command = match

@@ -35,6 +35,13 @@ class AutoStartupTest(unittest.TestCase):
                 service.ensure_fixed_webhook(URL)
             register.assert_not_called()
 
+    def test_existing_webhook_without_buttons_warns_without_reregistering(self):
+        with patch("max_api.subscriptions", return_value={URL: ["bot_started", "message_created"]}), \
+             patch("service.register_webhook") as register, self.assertLogs("service", "WARNING") as logs:
+            service.ensure_fixed_webhook(URL)
+        self.assertIn("не подписан на message_callback", logs.output[0])
+        register.assert_not_called()
+
     def test_fixed_address_does_not_invent_new_secret(self):
         env = dict(os.environ, MAX_WEBHOOK_URL=URL, MAX_WEBHOOK_SECRET="", DEV_TUNNEL="")
         result = subprocess.run(

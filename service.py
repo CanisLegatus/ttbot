@@ -51,6 +51,8 @@ def next_event(lane):
     if row is None:
         return False
     update = json.loads(row["body"])
+    if update.get("update_type") == "message_callback":
+        log.info("button_received event=%s route=%s", row["id"], lane)
     try:
         if lane == "join":
             with database.get_connection(write=True) as conn:
@@ -436,6 +438,8 @@ def next_delivery(endpoint):
             conn.execute("""
                 UPDATE outbox SET status='sent', body=NULL, recipient='', error=NULL, finished_at=? WHERE id=?
             """, (bot.now(), row["id"]))
+        if endpoint == "answers":
+            log.info("button_reply_accepted job=%s", row["id"])
     return True
 
 
@@ -490,6 +494,10 @@ def ensure_fixed_webhook(url):
     validate_webhook_url(url)
     active = max_api.subscriptions()
     if url in active:
+        types = active[url]
+        if types and "message_callback" not in types:
+            log.warning("Существующий вебхук MAX не подписан на message_callback: "
+                        "команды могут работать, но нажатия кнопок не поступят. Подписку не меняю.")
         log.info("Вебхук MAX уже зарегистрирован: %s", url)
         return
     if active:

@@ -84,6 +84,17 @@ class BotTest(unittest.TestCase):
         with database.get_connection(write=True) as conn:
             conn.execute("UPDATE panels SET edited_at=0, next_attempt=0")
 
+    def test_private_button_uses_remembered_chat_if_recipient_user_missing(self):
+        revision = self.start_panel(USER)
+        update = callback("tickets", f"ui:{revision}:participant_home", USER)
+        del update["message"]["recipient"]["user_id"]
+        wrong = callback("wrong-chat", f"ui:{revision}:participant_home", USER, chat_id=999)
+        del wrong["message"]["recipient"]["user_id"]
+        self.process(wrong)
+        self.assertEqual(self.rows("SELECT revision FROM panels"), [(revision,)])
+        self.process(update)
+        self.assertNotEqual(self.rows("SELECT revision FROM panels"), [(revision,)])
+
     def test_webhook_authentication_deduplication_and_retry(self):
         self.start_panel()
         update = self.tap("event", "create_giveaway")
